@@ -5,8 +5,14 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Orleans.Sdk" />
+    <PackageReference Include="Microsoft.Orleans.Reminders" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="Dapper" />
     <PackageReference Include="Pgvector" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="District50.Silo" />
+    <InternalsVisibleTo Include="District50.HeadlessSim" />
+    <InternalsVisibleTo Include="District50.Grains.Tests" />
   </ItemGroup>
 </Project>

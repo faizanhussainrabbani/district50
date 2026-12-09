@@ -1,0 +1,724 @@
+using System.Text.Json;
+using District50.Contracts;
+using District50.Contracts.Actions;
+using District50.Contracts.Grains;
+using District50.Contracts.Models;
+using District50.Domain.Clock;
+using District50.Domain.Economy;
+using District50.Domain.Rules;
+using District50.Grains.Inference;
+using District50.Grains.Persistence;
+using District50.Grains.Security;
+using District50.Grains.Vectors;
+using Microsoft.Extensions.Logging;
+using Orleans;
+
+namespace District50.Grains.Grains;
+
+internal sealed class ResidentAgentGrain(
+    IDistrict50Repository repository,
+    Tier2WriteBehindChannel tier2Channel,
+    ISimulationClock clock,
+    InferenceOptions inferenceOptions,
+    ILogger<ResidentAgentGrain> logger) : Grain, IResidentAgentGrain
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private readonly ResidentMemoryRingBuffer _memories = new(ShardKeys.HotMemoryCacheCapacity);
+    private readonly List<HumanDirectiveDto> _directives = [];
+    private readonly Dictionary<Guid, HumanEscalationDto> _escalations = [];
+    private readonly Dictionary<Guid, IReadOnlyList<ResourceAmount>> _activeEscrows = [];
+
+    private ResidentSnapshotDto? _snapshot;
+    private ResidentPrivateVectors _vectors = new(new float[ShardKeys.EmbeddingDimensions], new float[ShardKeys.EmbeddingDimensions]);
+    private ResourceLedger _ledger = ResourceLedger.CreateWithWelcomeKit(CraftSpecialty.Timbercraft);
+    private SubscriptionTier _subscriptionTier = SubscriptionTier.Free;
+    private int _highestWarningDaySent;
+    private int _outgoingProposalsToday;
+    private int _recapsRunToday;
+    private Guid? _pendingDeliberationRequestId;
+    private int _reservedDeliberationCp;
+    private IGrainTimer? _deliberationWatchdog;
+
+    public override async Task OnActivateAsync(CancellationToken cancellationToken)
+    {
+        var residentId = this.GetPrimaryKeyString();
+        var stored = await repository.GetResidentAsync(residentId, cancellationToken);
+        if (stored is not null)
+        {
+            _snapshot = stored.Snapshot;
+            _vectors = stored.Vectors;
+            _subscriptionTier = stored.SubscriptionTier;
+            _highestWarningDaySent = stored.HighestWarningDaySent;
+            _outgoingProposalsToday = stored.OutgoingProposalsToday;
+            _recapsRunToday = stored.RecapsRunToday;
+
+            _activeEscrows.Clear();
+            foreach (var (pid, bundle) in stored.ActiveProposalEscrows)
+            {
+                _activeEscrows[pid] = bundle;
+            }
+
+            _ledger = ResourceLedger.FromBalances(stored.Snapshot.Inventory, _activeEscrows);
+
+            _directives.Clear();
+            _directives.AddRange(stored.Snapshot.ActiveDirectives);
+
+            _escalations.Clear();
+            foreach (var esc in await repository.GetPendingEscalationsAsync(residentId, cancellationToken))
+            {
+                _escalations[esc.EscalationId] = esc;
+            }
+
+            var recentMemories = await repository.GetRecentMemoriesAsync(residentId, ShardKeys.HotMemoryCacheCapacity, cancellationToken);
+            _memories.Hydrate(recentMemories);
+        }
+
+        await base.OnActivateAsync(cancellationToken);
+    }
+
+    public Task<ResidentSnapshotDto> GetSnapshotAsync()
+    {
+        if (_snapshot is null)
+        {
+            throw new InvalidOperationException($"Resident '{this.GetPrimaryKeyString()}' has not been initialized.");
+        }
+
+        return Task.FromResult(_snapshot);
+    }
+
+    public Task<IReadOnlyList<HumanEscalationDto>> GetPendingEscalationsAsync() =>
+        Task.FromResult<IReadOnlyList<HumanEscalationDto>>(
+            _escalations.Values.Where(e => e.Status == EscalationStatus.Pending).OrderBy(e => e.ExpiresAt).ToArray());
+
+    public async Task<CommandResult> InitializeAsync(
+        string userId,
+        string shardId,
+        int plotId,
+        string displayName,
+        CraftSpecialty specialty,
+        AestheticTag aesthetic,
+        string initialStandingOrder)
+    {
+        if (_snapshot is not null)
+        {
+            return CommandResult.Fail("ALREADY_INITIALIZED", $"Resident '{this.GetPrimaryKeyString()}' is already initialized.");
+        }
+
+        await repository.EnsureUserAsync(userId, "local", _subscriptionTier);
+
+        var pool = GrainFactory.GetGrain<IInferencePoolGrain>(0);
+        var tasteVec = await pool.ComputeEmbeddingAsync($"{aesthetic} {specialty} {initialStandingOrder}", EmbeddingKind.Document);
+        var privateVec = await pool.ComputeEmbeddingAsync($"private:{userId}:{aesthetic}", EmbeddingKind.Document);
+        _vectors = new ResidentPrivateVectors(tasteVec, privateVec);
+
+        _ledger = ResourceLedger.CreateWithWelcomeKit(specialty);
+        _directives.Clear();
+
+        var sanitizedOrder = DirectiveSanitizer.SanitizeDirective(initialStandingOrder);
+        if (!string.IsNullOrWhiteSpace(sanitizedOrder))
+        {
+            var standingDirective = new HumanDirectiveDto(Guid.NewGuid(), DirectiveKind.StandingOrder, sanitizedOrder, clock.CurrentUtc);
+            _directives.Add(standingDirective);
+        }
+
+        _snapshot = new ResidentSnapshotDto(
+            this.GetPrimaryKeyString(),
+            userId,
+            shardId,
+            plotId,
+            DirectiveSanitizer.FilterPublicText(displayName, 48),
+            specialty,
+            aesthetic,
+            ShardKeys.MaxCivicEnergy,
+            DirectivesUsedToday: 0,
+            ResidentStatus.Active,
+            AgentActivityStatus.Idle,
+            StateVersion: 1,
+            clock.CurrentUtc,
+            _ledger.ToBalanceDtos(),
+            _directives.ToArray());
+
+        await PersistTier1StateAsync();
+        foreach (var dir in _directives)
+        {
+            await repository.SaveDirectiveAsync(shardId, _snapshot.ResidentId, dir);
+        }
+
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> RecordHumanCheckinAsync()
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        var reactivatedStatus = _snapshot.Status == ResidentStatus.VacationMode ? ResidentStatus.Active : _snapshot.Status;
+        var reactivatedActivity = _snapshot.ActivityStatus == AgentActivityStatus.Vacation ? AgentActivityStatus.Idle : _snapshot.ActivityStatus;
+        _highestWarningDaySent = 0;
+
+        _snapshot = _snapshot with
+        {
+            Status = reactivatedStatus,
+            ActivityStatus = reactivatedActivity,
+            LastHumanCheckinAt = clock.CurrentUtc,
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> SubmitHumanDirectiveAsync(string rawDirectiveText, DirectiveKind kind)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        if (kind == DirectiveKind.DailySteering && !CivicEnergyPolicy.CanSubmitHumanDirective(_snapshot.DirectivesUsedToday))
+        {
+            return CommandResult.Fail("DIRECTIVE_LIMIT_REACHED", $"Daily human steering limit ({ShardKeys.MaxDailyDirectives}/24h) reached.");
+        }
+
+        var sanitized = DirectiveSanitizer.SanitizeDirective(rawDirectiveText);
+        if (string.IsNullOrWhiteSpace(sanitized))
+        {
+            return CommandResult.Fail("EMPTY_DIRECTIVE", "Directive text cannot be empty after sanitization.");
+        }
+
+        var directive = new HumanDirectiveDto(Guid.NewGuid(), kind, sanitized, clock.CurrentUtc);
+        _directives.Add(directive);
+
+        var nextUsed = kind == DirectiveKind.DailySteering
+            ? _snapshot.DirectivesUsedToday + 1
+            : _snapshot.DirectivesUsedToday;
+
+        _snapshot = _snapshot with
+        {
+            DirectivesUsedToday = nextUsed,
+            LastHumanCheckinAt = clock.CurrentUtc,
+            ActiveDirectives = _directives.ToArray(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        // Tier-1 synchronous write-through (NFR-01, NFR-05)
+        await repository.SaveDirectiveAsync(_snapshot.ShardId, _snapshot.ResidentId, directive);
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> ResolveEscalationAsync(Guid escalationId, EscalationStatus decision, string? resolutionJson = null)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        if (!_escalations.TryGetValue(escalationId, out var existing) || existing.Status != EscalationStatus.Pending)
+        {
+            return CommandResult.Fail("ESCALATION_NOT_FOUND", $"Pending escalation '{escalationId}' not found.");
+        }
+
+        var updated = existing with { Status = decision };
+        _escalations[escalationId] = updated;
+        await repository.SaveEscalationAsync(updated, resolutionJson);
+
+        if (existing.ProposalId.HasValue)
+        {
+            var voteChoice = decision switch
+            {
+                EscalationStatus.Approved => VoteChoice.Approve,
+                EscalationStatus.Countered => VoteChoice.CounterAmend,
+                _ => VoteChoice.Veto
+            };
+
+            var proposalGrain = GrainFactory.GetGrain<IProposalGrain>(existing.ProposalId.Value);
+            await proposalGrain.RecordHumanRatificationAsync(_snapshot.ResidentId, voteChoice, resolutionJson);
+        }
+
+        _snapshot = _snapshot with
+        {
+            LastHumanCheckinAt = clock.CurrentUtc,
+            StateVersion = _snapshot.StateVersion + 1
+        };
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    /// <summary>
+    /// Non-blocking deliberation dispatch (ADR-001, NFR-01).
+    /// Returns immediately (&lt; 2 ms) after enqueuing into IInferencePoolGrain; never awaits LLM decoding.
+    /// </summary>
+    public async Task<CommandResult> TriggerDeliberationAsync(string triggerReason)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        if (_snapshot.Status != ResidentStatus.Active)
+        {
+            return CommandResult.Fail("RESIDENT_NOT_ACTIVE", $"Cannot deliberate while status is {_snapshot.Status}.");
+        }
+
+        if (_snapshot.ActivityStatus == AgentActivityStatus.Deliberating)
+        {
+            return CommandResult.Fail("ALREADY_DELIBERATING", "Deliberation is already in flight.");
+        }
+
+        if (_snapshot.CivicEnergy < 1)
+        {
+            return CommandResult.Fail("INSUFFICIENT_CIVIC_ENERGY", "Resident has 0 Civic Energy remaining today.");
+        }
+
+        var requestId = Guid.NewGuid();
+        var nextVersion = _snapshot.StateVersion + 1;
+        _pendingDeliberationRequestId = requestId;
+        _reservedDeliberationCp = 1;
+
+        _snapshot = _snapshot with
+        {
+            CivicEnergy = _snapshot.CivicEnergy - 1,
+            ActivityStatus = AgentActivityStatus.Deliberating,
+            StateVersion = nextVersion
+        };
+
+        // Top-5 hot SIMD memory context assembly (< 0.5 ms in-RAM; private_match_vec NEVER included!)
+        var topMemories = _memories.SearchTopK(_vectors.TasteVec, k: 5);
+        var directivesBlock = string.Join("\n", _directives.TakeLast(4).Select(d => DirectiveSanitizer.WrapDirectiveForPrompt(d.DirectiveId, d.SanitizedText)));
+        var memoriesBlock = string.Join("\n", topMemories.Select(m => $"- {m.Memory.SummaryText}"));
+        var dynamicContext = $"Resident={_snapshot.DisplayName}; Specialty={_snapshot.Specialty}; Aesthetic={_snapshot.Aesthetic}; CP={_snapshot.CivicEnergy}; Trigger={triggerReason}\nMemories:\n{memoriesBlock}\nDirectives:\n{directivesBlock}";
+
+        var request = new DeliberationRequestDto(
+            requestId,
+            _snapshot.ShardId,
+            _snapshot.ResidentId,
+            nextVersion,
+            triggerReason,
+            dynamicContext);
+
+        // Arm 15-second GPU outage watchdog (ADR-001)
+        _deliberationWatchdog?.Dispose();
+        var timeout = TimeSpan.FromSeconds(Math.Max(1, inferenceOptions.DeliberationTimeoutSeconds));
+        _deliberationWatchdog = this.RegisterGrainTimer(
+            OnDeliberationWatchdogTimeoutAsync,
+            requestId,
+            new GrainTimerCreationOptions { DueTime = timeout, Period = Timeout.InfiniteTimeSpan });
+
+        var pool = GrainFactory.GetGrain<IInferencePoolGrain>(0);
+        var enqueueResult = await pool.EnqueueDeliberationAsync(request);
+        if (!enqueueResult.Succeeded)
+        {
+            // Immediate clean rollback if bounded queue is saturated
+            CancelDeliberationAndRefundCp();
+            return enqueueResult;
+        }
+
+        return CommandResult.Ok();
+    }
+
+    public async Task ApplyDeliberationResultAsync(long expectedStateVersion, DeliberationResultDto result)
+    {
+        if (_snapshot is null)
+        {
+            return;
+        }
+
+        if (_pendingDeliberationRequestId != result.RequestId || _snapshot.StateVersion != expectedStateVersion)
+        {
+            // Stale or already timed-out callback — ignore cleanly without corrupting state
+            GrainsLog.StaleDeliberationIgnored(logger, result.RequestId, _snapshot.ResidentId);
+            return;
+        }
+
+        _deliberationWatchdog?.Dispose();
+        _deliberationWatchdog = null;
+        _pendingDeliberationRequestId = null;
+
+        if (!result.Succeeded || result.Decision is null)
+        {
+            // Clean fault recovery: refund provisionally reserved CP and fall back to deterministic IDLE_SCOUT
+            var refundedCp = Math.Min(ShardKeys.MaxCivicEnergy, _snapshot.CivicEnergy + _reservedDeliberationCp);
+            _reservedDeliberationCp = 0;
+            _snapshot = _snapshot with
+            {
+                CivicEnergy = refundedCp,
+                ActivityStatus = AgentActivityStatus.Idle,
+                StateVersion = _snapshot.StateVersion + 1
+            };
+
+            await RecordMemoryAsync("DELIBERATION_FALLBACK", $"Fallback IDLE_SCOUT ({result.FailureReason ?? "UNKNOWN"}).", 0.2f);
+            await PersistTier1StateAsync();
+            return;
+        }
+
+        // Validate against authoritative domain rules (restoring reserved CP temporarily for ActionValidationGate)
+        var validationActor = _snapshot with { CivicEnergy = _snapshot.CivicEnergy + _reservedDeliberationCp };
+        var neighborhood = GrainFactory.GetGrain<INeighborhoodGrain>(_snapshot.ShardId);
+        var map = await neighborhood.GetMapSnapshotAsync();
+
+        var context = new ActionValidationContext(
+            validationActor,
+            _ledger,
+            _outgoingProposalsToday,
+            map.Plots.ToDictionary(p => p.PlotId),
+            map.Roads.ToDictionary(r => r.RoadSegmentId, StringComparer.Ordinal),
+            map.Landmarks.ToDictionary(l => l.LandmarkZoneId, StringComparer.Ordinal),
+            map.ActiveCovenants,
+            new Dictionary<string, NeighborSummary>(StringComparer.Ordinal),
+            new Dictionary<Guid, ProposalSnapshotDto>());
+
+        var validation = ActionValidationGate.Validate(result.Decision, context);
+        if (!validation.IsValid)
+        {
+            // Invalid action burns 1 CP (already reserved) and falls back to IDLE_SCOUT (ADR-003)
+            _reservedDeliberationCp = 0;
+            _snapshot = _snapshot with
+            {
+                ActivityStatus = AgentActivityStatus.Idle,
+                StateVersion = _snapshot.StateVersion + 1
+            };
+
+            GrainsLog.AiActionRejected(logger, _snapshot.ResidentId, validation.ErrorCode, validation.Reason);
+            await RecordMemoryAsync("VALIDATION_REJECTED", $"Action rejected ({validation.ErrorCode}); fell back to scout.", 0.3f);
+            await PersistTier1StateAsync();
+            return;
+        }
+
+        // Deduct any extra CP (e.g. 2-CP civic actions beyond the 1 CP already reserved)
+        var extraCp = Math.Max(0, validation.CivicEnergyCost - _reservedDeliberationCp);
+        _reservedDeliberationCp = 0;
+        var finalCp = Math.Max(0, _snapshot.CivicEnergy - extraCp);
+
+        await ExecuteValidatedActionAsync(result.Decision);
+
+        _snapshot = _snapshot with
+        {
+            CivicEnergy = finalCp,
+            ActivityStatus = AgentActivityStatus.Idle,
+            Inventory = _ledger.ToBalanceDtos(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        var filteredThought = DirectiveSanitizer.FilterPublicText(result.Decision.PublicThought, 120);
+        await RecordMemoryAsync(result.Decision.Action.ActionKind.ToString(), $"{result.Decision.IntentSummary} | {filteredThought}", 0.6f);
+        await PersistTier1StateAsync();
+    }
+
+    public async Task<CommandResult> ReserveResourcesAsync(Guid proposalId, IReadOnlyList<ResourceAmount> bundle)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        var result = _ledger.ReserveForProposal(proposalId, bundle);
+        if (!result.Succeeded)
+        {
+            return result;
+        }
+
+        _activeEscrows[proposalId] = bundle.ToArray();
+        _snapshot = _snapshot with
+        {
+            Inventory = _ledger.ToBalanceDtos(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        // Tier-1 synchronous write-through (NFR-04, NFR-05)
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> CommitEscrowAsync(Guid proposalId, IReadOnlyList<ResourceAmount>? incomingBundle = null)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        var result = _ledger.CommitEscrow(proposalId, incomingBundle);
+        if (!result.Succeeded)
+        {
+            return result;
+        }
+
+        _activeEscrows.Remove(proposalId);
+        _snapshot = _snapshot with
+        {
+            Inventory = _ledger.ToBalanceDtos(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> RefundEscrowAsync(Guid proposalId)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        if (!_ledger.RefundEscrow(proposalId))
+        {
+            return CommandResult.Ok("Already refunded.");
+        }
+
+        _activeEscrows.Remove(proposalId);
+        _snapshot = _snapshot with
+        {
+            Inventory = _ledger.ToBalanceDtos(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task OnShardTickAsync(long tickNumber, bool isDayRollover)
+    {
+        if (_snapshot is null || _snapshot.Status == ResidentStatus.Archived)
+        {
+            return;
+        }
+
+        var dirty = false;
+
+        // 1. Passive resource production every 4 ticks (+1 own material when Active)
+        if (tickNumber > 0 && tickNumber % SimulationTimeConstants.TicksPerProductionCycle == 0)
+        {
+            var added = _ledger.ApplyPassiveProduction(_snapshot.Specialty, _snapshot.Status);
+            if (added > 0)
+            {
+                dirty = true;
+            }
+        }
+
+        // 2. Daily rollover (00:00 UTC): refill CP to 10 (zero rollover), reset daily quotas, evaluate inactivity
+        if (isDayRollover)
+        {
+            _outgoingProposalsToday = 0;
+            _recapsRunToday = 0;
+
+            var refilledCp = CivicEnergyPolicy.RefillDaily(_snapshot.CivicEnergy);
+            _snapshot = _snapshot with
+            {
+                CivicEnergy = refilledCp,
+                DirectivesUsedToday = 0
+            };
+            dirty = true;
+
+            var inactivity = InactivityLifecyclePolicy.Evaluate(
+                _snapshot.Status,
+                _subscriptionTier,
+                _snapshot.LastHumanCheckinAt,
+                clock.GetUtcAtTick(tickNumber),
+                _highestWarningDaySent);
+
+            switch (inactivity.Action)
+            {
+                case InactivityAction.SendWarningDay10:
+                    _highestWarningDaySent = InactivityLifecyclePolicy.Warning1DayThreshold;
+                    break;
+
+                case InactivityAction.TransitionToVacationModeDay14:
+                    _highestWarningDaySent = InactivityLifecyclePolicy.VacationModeDayThreshold;
+                    var refunded = _ledger.RefundAllEscrows();
+                    foreach (var pid in refunded)
+                    {
+                        _activeEscrows.Remove(pid);
+                    }
+
+                    _snapshot = _snapshot with
+                    {
+                        Status = ResidentStatus.VacationMode,
+                        ActivityStatus = AgentActivityStatus.Vacation
+                    };
+                    break;
+
+                case InactivityAction.SendFinalWarningDay19:
+                    _highestWarningDaySent = inactivity.ReclamationThresholdDays - 2;
+                    break;
+
+                case InactivityAction.ArchiveAndReclaim:
+                    await ExecuteReclamationAsync(tickNumber);
+                    return;
+            }
+        }
+
+        if (dirty)
+        {
+            _snapshot = _snapshot with
+            {
+                Inventory = _ledger.ToBalanceDtos(),
+                StateVersion = _snapshot.StateVersion + 1
+            };
+            await PersistTier1StateAsync();
+        }
+    }
+
+    private async Task ExecuteValidatedActionAsync(AgentDecisionEnvelope decision)
+    {
+        if (_snapshot is null)
+        {
+            return;
+        }
+
+        switch (decision.Action)
+        {
+            case StartBuildAction build:
+                if (BlueprintCatalog.TryGetResidential(build.BlueprintId, out var bp) && bp is not null)
+                {
+                    var plotGrain = GrainFactory.GetGrain<IPlotGrain>(ShardKeys.PlotKey(_snapshot.ShardId, build.TargetPlotId));
+                    var currentPlot = await plotGrain.GetSnapshotAsync();
+                    var cost = BlueprintCatalog.GetEffectiveResidentialCost(bp, currentPlot.Tier);
+                    if (_ledger.TrySpendAvailable(cost).Succeeded)
+                    {
+                        await plotGrain.StartBuildAsync(_snapshot.ResidentId, bp.Id, bp.Aesthetic, bp.Tier);
+                    }
+                }
+
+                break;
+
+            case ProposeTradeAction trade:
+                var proposalId = Guid.NewGuid();
+                var proposalGrain = GrainFactory.GetGrain<IProposalGrain>(proposalId);
+                await proposalGrain.InitiateAsync(
+                    _snapshot.ShardId,
+                    _snapshot.ResidentId,
+                    ProposalType.Trade,
+                    JsonSerializer.Serialize(trade, JsonOptions),
+                    [trade.TargetResidentId],
+                    [new ResourceAmount(trade.OfferResource, trade.OfferQty)],
+                    clock.GetProposalExpiryTick(ProposalType.Trade));
+                _outgoingProposalsToday++;
+                break;
+
+            case IdleScoutAction:
+                break;
+        }
+    }
+
+    private async Task ExecuteReclamationAsync(long tickNumber)
+    {
+        if (_snapshot is null)
+        {
+            return;
+        }
+
+        var refunded = _ledger.RefundAllEscrows();
+        foreach (var pid in refunded)
+        {
+            _activeEscrows.Remove(pid);
+        }
+
+        if (_snapshot.OwnedPlotId.HasValue)
+        {
+            var plotId = _snapshot.OwnedPlotId.Value;
+            var plotGrain = GrainFactory.GetGrain<IPlotGrain>(ShardKeys.PlotKey(_snapshot.ShardId, plotId));
+            var plotSnap = await plotGrain.GetSnapshotAsync();
+            await repository.SaveMuseumArchiveAsync(
+                _snapshot.ShardId,
+                plotId,
+                _snapshot.ResidentId,
+                _snapshot.UserId,
+                JsonSerializer.Serialize(plotSnap, JsonOptions));
+
+            var neighborhood = GrainFactory.GetGrain<INeighborhoodGrain>(_snapshot.ShardId);
+            await neighborhood.ReleaseResidentSeatAsync(_snapshot.ResidentId, plotId);
+        }
+
+        _snapshot = _snapshot with
+        {
+            OwnedPlotId = null,
+            Status = ResidentStatus.Archived,
+            ActivityStatus = AgentActivityStatus.Vacation,
+            Inventory = _ledger.ToBalanceDtos(),
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        await PersistTier1StateAsync();
+
+        var waitlist = GrainFactory.GetGrain<IWaitlistGrain>(_snapshot.ShardId);
+        await waitlist.NotifySeatVacatedAsync(tickNumber);
+    }
+
+    private async Task OnDeliberationWatchdogTimeoutAsync(Guid requestId)
+    {
+        if (_snapshot is null || _pendingDeliberationRequestId != requestId)
+        {
+            return;
+        }
+
+        GrainsLog.WatchdogTimeoutFired(logger, _snapshot.ResidentId, requestId);
+        CancelDeliberationAndRefundCp();
+        await RecordMemoryAsync("WATCHDOG_TIMEOUT", "GPU inference timed out; refunded CP and fell back to IDLE_SCOUT.", 0.25f);
+        await PersistTier1StateAsync();
+    }
+
+    private void CancelDeliberationAndRefundCp()
+    {
+        _deliberationWatchdog?.Dispose();
+        _deliberationWatchdog = null;
+        _pendingDeliberationRequestId = null;
+
+        if (_snapshot is not null)
+        {
+            var refunded = Math.Min(ShardKeys.MaxCivicEnergy, _snapshot.CivicEnergy + _reservedDeliberationCp);
+            _reservedDeliberationCp = 0;
+            _snapshot = _snapshot with
+            {
+                CivicEnergy = refunded,
+                ActivityStatus = AgentActivityStatus.Idle,
+                StateVersion = _snapshot.StateVersion + 1
+            };
+        }
+    }
+
+    private async Task RecordMemoryAsync(string eventType, string summary, float importance)
+    {
+        if (_snapshot is null)
+        {
+            return;
+        }
+
+        var pool = GrainFactory.GetGrain<IInferencePoolGrain>(0);
+        var embedding = await pool.ComputeEmbeddingAsync(summary, EmbeddingKind.Document);
+        var mem = new StoredAgentMemory(
+            Guid.NewGuid(),
+            _snapshot.ResidentId,
+            _snapshot.ShardId,
+            eventType,
+            summary,
+            importance,
+            embedding,
+            clock.CurrentUtc);
+
+        _memories.Add(mem);
+        tier2Channel.EnqueueMemory(mem);
+    }
+
+    private Task PersistTier1StateAsync()
+    {
+        if (_snapshot is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        var state = new ResidentStoredState(
+            _snapshot,
+            _vectors,
+            _subscriptionTier,
+            _highestWarningDaySent,
+            _outgoingProposalsToday,
+            _recapsRunToday,
+            _activeEscrows);
+
+        return repository.SaveResidentAndInventoryAsync(state);
+    }
+}
