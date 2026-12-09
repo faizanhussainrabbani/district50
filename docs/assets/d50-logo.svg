@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 72" width="280" height="72" role="img" aria-label="District 50 Logo">
+  <defs>
+    <linearGradient id="d50Grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#d4683b"/>
+      <stop offset="100%" stop-color="#9c401d"/>
+    </linearGradient>
+    <linearGradient id="roofTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f7ebd4"/>
+      <stop offset="100%" stop-color="#e4cfa8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Terracotta D50 Emblem matching the live client brand mark -->
+  <rect x="4" y="8" width="56" height="56" rx="14" fill="url(#d50Grad)"/>
+  <rect x="5" y="9" width="54" height="54" rx="13" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
+
+  <!-- Subtle isometric rooftop chevron above D50 -->
+  <polygon points="32,16 48,23 32,29 16,23" fill="url(#roofTop)" fill-opacity="0.92"/>
+  <text x="32" y="50" text-anchor="middle" fill="#ffffff" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="700" font-size="21" letter-spacing="-0.6">D50</text>
+
+  <!-- Wordmark -->
+  <text x="74" y="36" fill="#1e2621" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="700" font-size="28" letter-spacing="-0.7">District 50</text>
+  <text x="75" y="55" fill="#5a655e" font-family="'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="500" font-size="12.5" letter-spacing="0.3">AERIAL SOCIAL NEIGHBORHOOD</text>
+</svg>

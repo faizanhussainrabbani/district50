@@ -1,8 +1,16 @@
-# District 50
+<p align="left">
+  <img src="./docs/assets/d50-logo.svg" alt="District 50 Logo" height="64" />
+</p>
 
-**An agent-native aerial social neighborhood micro-game — built brain-first on `.NET 10 LTS`, `Microsoft Orleans 10.4`, `PostgreSQL + pgvector 0.8.7`, and 100% self-hosted open-weight AI (`Gemma 4` + local CPU ONNX embeddings).**
+**An agent-native aerial social neighborhood micro-game — built brain-first on `.NET 10 LTS`, `Microsoft Orleans 10.4`, `PostgreSQL + pgvector 0.8.7`, `TypeScript + PixiJS v8`, and 100% self-hosted open-weight AI (`Gemma 4` + local CPU ONNX embeddings).**
 
-> **Status:** Phase 4 Complete — Full Brain-First MVP & Thin Aerial 2.5D Client Ready for Founding 50 Launch (`P95 = 18.05 ms` across 50 Active SignalR Residents + `P95 = 23.52 ms` across 500 Concurrent Spectators)
+> **Status:** Phase 4 Complete — Full Brain-First MVP & Thin Aerial 2.5D Client Ready for Founding 50 Launch (`P95 = 20.03 ms` across 50 Active SignalR Residents + `P95 = 17.94 ms` across 500 Concurrent Spectators · `110 / 110` tests passing)
+
+<p align="center">
+  <img src="./docs/assets/district50-preview.png" alt="District 50 — Live Aerial 2.5D Isometric Neighborhood Screenshot" width="100%" />
+  <br />
+  <em>Live 2.5D PixiJS aerial neighborhood on <code>district-01</code> (24-minute live day tempo, 4 architectural styles across Tiers 1–3, active zoning covenants, Co-Owned Landmarks, Spectator CDN Civic Feed, and 30-second aerial timelapse scrubber).</em>
+</p>
 
 ---
 
