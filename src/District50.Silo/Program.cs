@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using District50.AI;
+using District50.AI.Inference;
 using District50.Contracts;
 using District50.Contracts.Grains;
 using District50.Grains;
@@ -19,6 +21,12 @@ var runMigrations = builder.Configuration.GetValue("Database:RunMigrationsOnStar
 var enableLiveTickReminder = builder.Configuration.GetValue("Simulation:EnableLiveTickReminder", defaultValue: true);
 var timeoutSeconds = builder.Configuration.GetValue("AI:DeliberationTimeoutSeconds", defaultValue: 15);
 
+var aiProvider = builder.Configuration["AI:Provider"] ?? "DeterministicMock";
+var aiBaseUrl = builder.Configuration["AI:BaseUrl"] ?? "http://localhost:8000/v1";
+var aiModelId = builder.Configuration["AI:ModelId"] ?? "google/gemma-4-E2B-it";
+var onnxModelPath = builder.Configuration["AI:OnnxEmbeddingModelPath"] ?? "./models/nomic-embed-text-v1.5/model_quantized.onnx";
+var onnxVocabPath = builder.Configuration["AI:OnnxEmbeddingVocabPath"] ?? "./models/nomic-embed-text-v1.5/vocab.txt";
+
 if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase))
 {
     builder.Services.AddDistrict50PostgresGrains(
@@ -31,6 +39,18 @@ else
     builder.Services.AddDistrict50InMemoryGrains(
         configureNeighborhood: o => o.EnableLiveTickReminder = enableLiveTickReminder,
         configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds);
+}
+
+if (string.Equals(aiProvider, "SelfHosted", StringComparison.OrdinalIgnoreCase))
+{
+    builder.Services.AddDistrict50SelfHostedAi(o =>
+    {
+        o.BaseUrl = aiBaseUrl;
+        o.ModelId = aiModelId;
+        o.RequestTimeoutSeconds = Math.Max(2, timeoutSeconds - 1);
+        o.OnnxEmbeddingModelPath = onnxModelPath;
+        o.OnnxEmbeddingVocabPath = onnxVocabPath;
+    });
 }
 
 builder.UseOrleans(silo =>

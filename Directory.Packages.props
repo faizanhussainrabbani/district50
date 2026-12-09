@@ -17,7 +17,8 @@
     <PackageVersion Include="dbup-postgresql" Version="7.0.1" />
     <PackageVersion Include="Pgvector" Version="0.3.2" />
 
-    <!-- Self-Hosted Local CPU ONNX Embeddings -->
+    <!-- Self-Hosted Local CPU ONNX Embeddings & DI -->
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.5" />
     <PackageVersion Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" />
 
     <!-- ASP.NET Core SignalR MessagePack & OpenTelemetry -->

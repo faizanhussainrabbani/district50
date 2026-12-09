@@ -1,6 +1,7 @@
 using District50.Contracts;
 using District50.Contracts.Actions;
 using District50.Contracts.Grains;
+using District50.Contracts.Inference;
 using District50.Contracts.Models;
 using District50.Grains.Inference;
 using Orleans;

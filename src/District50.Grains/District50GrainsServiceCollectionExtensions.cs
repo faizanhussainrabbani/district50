@@ -1,8 +1,10 @@
+using District50.Contracts.Inference;
 using District50.Domain.Clock;
 using District50.Grains.Grains;
 using District50.Grains.Inference;
 using District50.Grains.Persistence;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 
 namespace District50.Grains;
@@ -66,8 +68,8 @@ public static class District50GrainsServiceCollectionExtensions
             services.AddSingleton<ISimulationClock, LiveSimulationClock>();
         }
 
-        services.AddSingleton<IAgentPlanner, DeterministicMockPlanner>();
-        services.AddSingleton<ITextEmbedder, DeterministicMockEmbedder>();
+        services.TryAddSingleton<IAgentPlanner, DeterministicMockPlanner>();
+        services.TryAddSingleton<ITextEmbedder, DeterministicMockEmbedder>();
 
         services.AddSingleton<Tier2WriteBehindChannel>();
         services.AddHostedService(sp => sp.GetRequiredService<Tier2WriteBehindChannel>());

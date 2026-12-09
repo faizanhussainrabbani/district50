@@ -2,7 +2,7 @@
 
 **An agent-native aerial social neighborhood micro-game — built brain-first on `.NET 10 LTS`, `Microsoft Orleans 10.4`, `PostgreSQL + pgvector 0.8.7`, and 100% self-hosted open-weight AI (`Gemma 4` + local CPU ONNX embeddings).**
 
-> **Status:** Phase 1 Complete (Deterministic Headless Engine, 7 Orleans 10.4 Grains, Postgres/pgvector Persistence & All Phase 1 Gates Verified) · Next: Phase 2 Self-Hosted AI Integration
+> **Status:** Phase 2 Complete (Self-Hosted Gemma 4 HTTP Planner, CPU ONNX `nomic-embed-text-v1.5`, Prefix Caching, Max-1 Retry & Phase 2 Eval Gates Verified) · Next: Phase 3 Accelerated Headless Emergent Validation
 
 ---
 
@@ -263,8 +263,8 @@ Monetization never sells extra Civic Energy or zoning votes:
 |---|---|---|---|
 | **Phase 0** | `.NET 10` solution, `District50.Contracts`, SQL migrations, `infra/`, ADRs `001`–`004`, Antigravity rules/skills | Zero-warning build, privacy/schema tests passing, `pgvector 0.8.7` live migration verified | **Complete** |
 | **Phase 1** | Pure `District50.Domain`, Dapper repos, 7 Orleans grains, mocked planner, `Orleans.TestingHost` suite | 100% concurrency/escrow tests, `< 15 s` crash recovery, in-process `P95 < 15 ms` | **Complete** |
-| **Phase 2** | `District50.AI` (`Gemma 4` + CPU ONNX `nomic-embed-text-v1.5`), prefix caching, safety filter | `< 1%` schema/rule rejection, `100%` prompt-injection defense, `> 75%` KV cache hit | Next |
-| **Phase 3** | `District50.HeadlessSim` virtual-clock 7-day (`672 ticks`) 50-agent emergent validation | `0` deadlocks, `>= 2` completed landmarks, distinct quarters, `< 250 KB` 24h timelapse | Planned |
+| **Phase 2** | `District50.AI` (`Gemma 4` + CPU ONNX `nomic-embed-text-v1.5`), prefix caching, safety filter | `< 1%` schema/rule rejection, `100%` prompt-injection defense, `> 75%` KV cache hit | **Complete** |
+| **Phase 3** | `District50.HeadlessSim` virtual-clock 7-day (`672 ticks`) 50-agent emergent validation | `0` deadlocks, `>= 2` completed landmarks, distinct quarters, `< 250 KB` 24h timelapse | Next |
 | **Phase 4** | Thin `TypeScript + PixiJS` aerial 2.5D client, timelapse UI, Stage 2 human chat, CDN spectator mode | 50 residents + 500 spectators soak test at end-to-end `P95 < 50 ms`; Founding 50 launch | Planned |
 
 ---

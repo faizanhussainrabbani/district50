@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
+using District50.AI;
 using District50.Contracts;
 using District50.Contracts.Actions;
 using District50.Contracts.Grains;
@@ -19,6 +20,8 @@ var seed = int.Parse(GetArg(args, "--seed", "42"), CultureInfo.InvariantCulture)
 var days = int.Parse(GetArg(args, "--days", "7"), CultureInfo.InvariantCulture);
 var agentCount = Math.Clamp(int.Parse(GetArg(args, "--agents", "50"), CultureInfo.InvariantCulture), 1, ShardKeys.MaxSeatsPerShard);
 var planner = GetArg(args, "--planner", "deterministic");
+var inferenceUrl = GetArg(args, "--inference-url", "http://localhost:8000/v1");
+var modelId = GetArg(args, "--model", "google/gemma-4-E2B-it");
 var outputPath = GetArg(args, "--output", string.Empty);
 
 var virtualClock = new VirtualSimulationClock();
@@ -37,6 +40,15 @@ using var host = Host.CreateDefaultBuilder()
             virtualClock,
             configureNeighborhood: o => o.EnableLiveTickReminder = false,
             configureInference: o => o.MockPlannerDelayMs = 0);
+
+        if (string.Equals(planner, "llm", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddDistrict50SelfHostedAi(o =>
+            {
+                o.BaseUrl = inferenceUrl;
+                o.ModelId = modelId;
+            });
+        }
     })
     .Build();
 

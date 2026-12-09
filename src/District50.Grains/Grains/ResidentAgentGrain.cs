@@ -2,11 +2,11 @@ using System.Text.Json;
 using District50.Contracts;
 using District50.Contracts.Actions;
 using District50.Contracts.Grains;
+using District50.Contracts.Inference;
 using District50.Contracts.Models;
 using District50.Domain.Clock;
 using District50.Domain.Economy;
 using District50.Domain.Rules;
-using District50.Grains.Inference;
 using District50.Grains.Persistence;
 using District50.Grains.Security;
 using District50.Grains.Vectors;
@@ -38,6 +38,9 @@ internal sealed class ResidentAgentGrain(
     private int _recapsRunToday;
     private Guid? _pendingDeliberationRequestId;
     private int _reservedDeliberationCp;
+    private int _deliberationRetryCount;
+    private string _lastTriggerReason = string.Empty;
+    private string _lastDynamicContext = string.Empty;
     private IGrainTimer? _deliberationWatchdog;
 
     public override async Task OnActivateAsync(CancellationToken cancellationToken)
@@ -278,6 +281,8 @@ internal sealed class ResidentAgentGrain(
         var nextVersion = _snapshot.StateVersion + 1;
         _pendingDeliberationRequestId = requestId;
         _reservedDeliberationCp = 1;
+        _deliberationRetryCount = 0;
+        _lastTriggerReason = triggerReason;
 
         _snapshot = _snapshot with
         {
@@ -290,7 +295,9 @@ internal sealed class ResidentAgentGrain(
         var topMemories = _memories.SearchTopK(_vectors.TasteVec, k: 5);
         var directivesBlock = string.Join("\n", _directives.TakeLast(4).Select(d => DirectiveSanitizer.WrapDirectiveForPrompt(d.DirectiveId, d.SanitizedText)));
         var memoriesBlock = string.Join("\n", topMemories.Select(m => $"- {m.Memory.SummaryText}"));
-        var dynamicContext = $"Resident={_snapshot.DisplayName}; Specialty={_snapshot.Specialty}; Aesthetic={_snapshot.Aesthetic}; CP={_snapshot.CivicEnergy}; Trigger={triggerReason}\nMemories:\n{memoriesBlock}\nDirectives:\n{directivesBlock}";
+        var inventorySummary = string.Join(", ", _snapshot.Inventory.Select(i => $"{i.Resource}={i.AvailableQty}(escrow:{i.EscrowedQty})"));
+        var dynamicContext = $"Resident={_snapshot.DisplayName}; ResidentId={_snapshot.ResidentId}; OwnedPlotId={_snapshot.OwnedPlotId}; Specialty={_snapshot.Specialty}; Aesthetic={_snapshot.Aesthetic}; CP={_snapshot.CivicEnergy + 1}; Trigger={triggerReason}\nInventory: {inventorySummary}\nMemories:\n{memoriesBlock}\nDirectives:\n{directivesBlock}";
+        _lastDynamicContext = dynamicContext;
 
         var request = new DeliberationRequestDto(
             requestId,
@@ -374,19 +381,57 @@ internal sealed class ResidentAgentGrain(
         var validation = ActionValidationGate.Validate(result.Decision, context);
         if (!validation.IsValid)
         {
-            // Invalid action burns 1 CP (already reserved) and falls back to IDLE_SCOUT (ADR-003)
+            GrainsLog.AiActionRejected(logger, _snapshot.ResidentId, validation.ErrorCode, validation.Reason);
+
+            // ADR-003: Allow at most 1 automatic retry with structured validation feedback before burning 1 CP
+            if (_deliberationRetryCount < CivicEnergyPolicy.MaxValidationRetries)
+            {
+                _deliberationRetryCount++;
+                var retryRequestId = Guid.NewGuid();
+                var retryVersion = _snapshot.StateVersion + 1;
+                _pendingDeliberationRequestId = retryRequestId;
+                _snapshot = _snapshot with { StateVersion = retryVersion };
+
+                var feedback = $"REJECTED ({validation.ErrorCode}): {validation.Reason} Choose a different valid action.";
+                var retryRequest = new DeliberationRequestDto(
+                    retryRequestId,
+                    _snapshot.ShardId,
+                    _snapshot.ResidentId,
+                    retryVersion,
+                    _lastTriggerReason,
+                    _lastDynamicContext,
+                    feedback);
+
+                var timeout = TimeSpan.FromSeconds(Math.Max(1, inferenceOptions.DeliberationTimeoutSeconds));
+                _deliberationWatchdog = this.RegisterGrainTimer(
+                    OnDeliberationWatchdogTimeoutAsync,
+                    retryRequestId,
+                    new GrainTimerCreationOptions { DueTime = timeout, Period = Timeout.InfiniteTimeSpan });
+
+                var pool = GrainFactory.GetGrain<IInferencePoolGrain>(0);
+                var enqueueRetry = await pool.EnqueueDeliberationAsync(retryRequest);
+                if (enqueueRetry.Succeeded)
+                {
+                    return;
+                }
+            }
+
+            // Second failure (or queue saturation on retry): burn 1 CP (already reserved) and fall back to IDLE_SCOUT
             _reservedDeliberationCp = 0;
+            _deliberationRetryCount = 0;
+            _pendingDeliberationRequestId = null;
             _snapshot = _snapshot with
             {
                 ActivityStatus = AgentActivityStatus.Idle,
                 StateVersion = _snapshot.StateVersion + 1
             };
 
-            GrainsLog.AiActionRejected(logger, _snapshot.ResidentId, validation.ErrorCode, validation.Reason);
             await RecordMemoryAsync("VALIDATION_REJECTED", $"Action rejected ({validation.ErrorCode}); fell back to scout.", 0.3f);
             await PersistTier1StateAsync();
             return;
         }
+
+        _deliberationRetryCount = 0;
 
         // Deduct any extra CP (e.g. 2-CP civic actions beyond the 1 CP already reserved)
         var extraCp = Math.Max(0, validation.CivicEnergyCost - _reservedDeliberationCp);

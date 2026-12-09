@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using District50.Contracts;
 using District50.Contracts.Actions;
 using District50.Contracts.Grains;
+using District50.Contracts.Inference;
 using District50.Contracts.Models;
 using District50.Domain.Rules;
 using Microsoft.Extensions.Hosting;
@@ -12,26 +13,6 @@ using Microsoft.Extensions.Logging;
 using Orleans;
 
 namespace District50.Grains.Inference;
-
-public interface IAgentPlanner
-{
-    Task<DeliberationResultDto> PlanActionAsync(DeliberationRequestDto request, CancellationToken ct = default);
-    Task<OvernightRecapEnvelope?> GenerateRecapAsync(string residentId, string dynamicRecapContext, CancellationToken ct = default);
-}
-
-public interface ITextEmbedder
-{
-    Task<float[]> EmbedAsync(string text, EmbeddingKind kind, CancellationToken ct = default);
-}
-
-public sealed class InferenceOptions
-{
-    public int BoundedQueueCapacity { get; set; } = 256;
-    public int WorkerConcurrency { get; set; } = 4;
-    public int DeliberationTimeoutSeconds { get; set; } = 15;
-    public int MockPlannerDelayMs { get; set; }
-    public bool SimulatePlannerHang { get; set; }
-}
 
 /// <summary>
 /// Deterministic Phase 1 planner for zero-GPU engine testing, concurrency benchmarks, and 7-day deterministic soaks.
