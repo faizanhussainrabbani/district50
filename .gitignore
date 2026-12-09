@@ -32,3 +32,7 @@ appsettings.Local.json
 *.onnx_data
 *.safetensors
 .hf_cache/
+
+# Web Client (Phase 4)
+node_modules/
+src/district50-web/dist/

@@ -11,6 +11,13 @@ public interface ISimulationClock
     long CurrentTick { get; }
     DateTimeOffset EpochUtc { get; }
     DateTimeOffset CurrentUtc { get; }
+    /// <summary>
+    /// Authoritative real-world wall-clock UTC used exclusively for NFR-07 daily LLM/CP quotas
+    /// and FR-11 real-calendar-day inactivity reclamation — strictly decoupled from accelerated world tempo.
+    /// In VirtualSimulationClock (tests / headless eval), tracks CurrentUtc deterministically.
+    /// </summary>
+    DateTimeOffset RealWallClockUtc { get; }
+    ShardTempoPreset Tempo { get; }
     long CurrentDay { get; }
     bool IsDayRollover { get; }
     bool IsProductionTick { get; }
@@ -27,8 +34,17 @@ public static class SimulationTimeConstants
     public const int CivicProposalTtlTicks = 192;        // 48 in-game hours (roads, landmarks, zoning, plot swaps)
     public const int WaitlistInviteTtlTicks = 192;       // 48 in-game hours
     public const int HeadlessEvalSevenDayTicks = 672;    // 7 * 96 ticks
+    public const int Live24MinDayTickSeconds = 15;       // 96 * 15s = 24 real minutes per in-game day (60x)
+    public const int Cozy24HourDayTickSeconds = 900;     // 96 * 900s = 24 real hours per in-game day (1x)
 
     public static readonly DateTimeOffset DefaultEpochUtc = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    public static int GetTickIntervalSeconds(ShardTempoPreset tempo) => tempo switch
+    {
+        ShardTempoPreset.Live24MinDay => Live24MinDayTickSeconds,
+        ShardTempoPreset.Cozy24HourDay => Cozy24HourDayTickSeconds,
+        _ => Cozy24HourDayTickSeconds
+    };
 
     public static long GetProposalTtlTicks(ProposalType proposalType) => proposalType switch
     {
@@ -60,6 +76,8 @@ public sealed class VirtualSimulationClock : ISimulationClock
     public long CurrentTick { get; private set; }
     public DateTimeOffset EpochUtc { get; }
     public DateTimeOffset CurrentUtc => GetUtcAtTick(CurrentTick);
+    public DateTimeOffset RealWallClockUtc => CurrentUtc;
+    public ShardTempoPreset Tempo => ShardTempoPreset.Cozy24HourDay;
     public long CurrentDay => CurrentTick / ShardKeys.TicksPerDay;
     public bool IsDayRollover => CurrentTick > 0 && CurrentTick % ShardKeys.TicksPerDay == 0;
     public bool IsProductionTick => CurrentTick > 0 && CurrentTick % SimulationTimeConstants.TicksPerProductionCycle == 0;
@@ -111,20 +129,27 @@ public sealed class LiveSimulationClock : ISimulationClock
 {
     private readonly TimeProvider _timeProvider;
 
-    public LiveSimulationClock(TimeProvider? timeProvider = null, DateTimeOffset? epochUtc = null)
+    public LiveSimulationClock(
+        TimeProvider? timeProvider = null,
+        DateTimeOffset? epochUtc = null,
+        ShardTempoPreset tempo = ShardTempoPreset.Cozy24HourDay)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
         EpochUtc = epochUtc ?? SimulationTimeConstants.DefaultEpochUtc;
+        Tempo = tempo;
     }
 
     public DateTimeOffset EpochUtc { get; }
+    public ShardTempoPreset Tempo { get; }
+    public DateTimeOffset RealWallClockUtc => _timeProvider.GetUtcNow();
 
     public long CurrentTick
     {
         get
         {
-            var elapsedMinutes = (_timeProvider.GetUtcNow() - EpochUtc).TotalMinutes;
-            return elapsedMinutes <= 0 ? 0 : (long)(elapsedMinutes / ShardKeys.TickDurationMinutes);
+            var elapsedSeconds = (_timeProvider.GetUtcNow() - EpochUtc).TotalSeconds;
+            var tickSeconds = SimulationTimeConstants.GetTickIntervalSeconds(Tempo);
+            return elapsedSeconds <= 0 ? 0 : (long)(elapsedSeconds / tickSeconds);
         }
     }
 

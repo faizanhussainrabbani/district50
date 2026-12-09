@@ -17,7 +17,9 @@ namespace District50.Grains.Grains;
 public sealed class NeighborhoodOptions
 {
     public bool EnableLiveTickReminder { get; set; }
+    public ShardTempoPreset TempoPreset { get; set; } = ShardTempoPreset.Live24MinDay;
     public string DefaultShardName { get; set; } = "Founding 50 — District 01";
+    public int TickIntervalSeconds => SimulationTimeConstants.GetTickIntervalSeconds(TempoPreset);
 }
 
 internal sealed class NeighborhoodGrain(
@@ -38,6 +40,7 @@ internal sealed class NeighborhoodGrain(
 
     private NeighborhoodHeader _header = null!;
     private MapSnapshotDto _cachedSnapshot = null!;
+    private IGrainTimer? _fastTempoTimer;
 
     public override async Task OnActivateAsync(CancellationToken cancellationToken)
     {
@@ -75,11 +78,30 @@ internal sealed class NeighborhoodGrain(
 
         if (options.EnableLiveTickReminder)
         {
-            await this.RegisterOrUpdateReminder(
-                ShardTickReminderName,
-                TimeSpan.FromMinutes(ShardKeys.TickDurationMinutes),
-                TimeSpan.FromMinutes(ShardKeys.TickDurationMinutes),
-                cancellationToken);
+            var tickPeriod = TimeSpan.FromSeconds(options.TickIntervalSeconds);
+            if (tickPeriod < TimeSpan.FromMinutes(1))
+            {
+                // Orleans Reminders enforce a >= 1 minute minimum period; use a GrainTimer for sub-minute 15s ticks
+                // plus a 5-minute Reminder keep-alive so the shard stays active across restarts.
+                _fastTempoTimer?.Dispose();
+                _fastTempoTimer = this.RegisterGrainTimer(
+                    OnFastTempoTickAsync,
+                    new GrainTimerCreationOptions { DueTime = tickPeriod, Period = tickPeriod });
+
+                await this.RegisterOrUpdateReminder(
+                    ShardTickReminderName,
+                    TimeSpan.FromMinutes(5),
+                    TimeSpan.FromMinutes(5),
+                    cancellationToken);
+            }
+            else
+            {
+                await this.RegisterOrUpdateReminder(
+                    ShardTickReminderName,
+                    tickPeriod,
+                    tickPeriod,
+                    cancellationToken);
+            }
         }
 
         await base.OnActivateAsync(cancellationToken);
@@ -233,6 +255,25 @@ internal sealed class NeighborhoodGrain(
         {
             var agent = GrainFactory.GetGrain<IResidentAgentGrain>(residentId);
             await agent.OnShardTickAsync(tickNumber, isDayRollover);
+
+            if (isDayRollover)
+            {
+                var updated = await repository.GetResidentAsync(residentId);
+                if (updated?.Snapshot.Status == ResidentStatus.Archived)
+                {
+                    _roster.Remove(residentId);
+                    _profileVectors.Remove(residentId);
+                    anyMapChange = true;
+                }
+            }
+        }
+
+        if (isDayRollover && anyMapChange)
+        {
+            foreach (var p in await repository.GetAllPlotsAsync(shardId))
+            {
+                _plots[p.PlotId] = p;
+            }
         }
 
         // 4. Expire elapsed open proposals (guaranteed escrow refunds)
@@ -326,12 +367,20 @@ internal sealed class NeighborhoodGrain(
 
     public async Task ReceiveReminder(string reminderName, TickStatus status)
     {
-        if (string.Equals(reminderName, ShardTickReminderName, StringComparison.Ordinal))
+        if (string.Equals(reminderName, ShardTickReminderName, StringComparison.Ordinal)
+            && options.TickIntervalSeconds >= 60)
         {
             var nextTick = Math.Max(_header.CurrentTick + 1, clock.CurrentTick);
             GrainsLog.AdvancingLiveTick(logger, _header.ShardId, nextTick);
             await AdvanceTickAsync(nextTick);
         }
+    }
+
+    private async Task OnFastTempoTickAsync()
+    {
+        var nextTick = _header.CurrentTick + 1;
+        GrainsLog.AdvancingLiveTick(logger, _header.ShardId, nextTick);
+        await AdvanceTickAsync(nextTick);
     }
 
     private async Task RecalculateAllPlotAestheticScoresAsync()

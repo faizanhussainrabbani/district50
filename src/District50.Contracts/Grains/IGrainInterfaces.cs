@@ -122,7 +122,8 @@ public interface IResidentAgentGrain : IGrainWithStringKey
         string displayName,
         CraftSpecialty specialty,
         AestheticTag aesthetic,
-        string initialStandingOrder);
+        string initialStandingOrder,
+        string? behavioralSeedSummary = null);
 
     [Alias("RecordHumanCheckinAsync")]
     Task<CommandResult> RecordHumanCheckinAsync();
@@ -132,6 +133,9 @@ public interface IResidentAgentGrain : IGrainWithStringKey
 
     [Alias("ResolveEscalationAsync")]
     Task<CommandResult> ResolveEscalationAsync(Guid escalationId, EscalationStatus decision, string? resolutionJson = null);
+
+    [Alias("EnqueueEscalationAsync")]
+    Task<CommandResult> EnqueueEscalationAsync(HumanEscalationDto escalation);
 
     [Alias("TriggerDeliberationAsync")]
     Task<CommandResult> TriggerDeliberationAsync(string triggerReason);
@@ -150,6 +154,9 @@ public interface IResidentAgentGrain : IGrainWithStringKey
 
     [Alias("OnShardTickAsync")]
     Task OnShardTickAsync(long tickNumber, bool isDayRollover);
+
+    [Alias("SpendCivicEnergyAsync")]
+    Task<CommandResult> SpendCivicEnergyAsync(int amount, string reason);
 }
 
 /// <summary>
@@ -204,7 +211,8 @@ public interface IWaitlistGrain : IGrainWithStringKey
         CraftSpecialty specialty,
         AestheticTag aesthetic,
         int preferredPlotId,
-        int priorityTier = 0);
+        int priorityTier = 0,
+        string? behavioralSeedSummary = null);
 
     [Alias("NotifySeatVacatedAsync")]
     Task<WaitlistEntryDto?> NotifySeatVacatedAsync(long currentTick);

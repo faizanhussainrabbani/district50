@@ -24,4 +24,7 @@ internal static partial class GrainsLog
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Deliberation watchdog fired for resident {ResidentId} (request {RequestId}); refunding CP and falling back to IDLE_SCOUT.")]
     public static partial void WatchdogTimeoutFired(ILogger logger, string residentId, Guid requestId);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Notification dispatched to {UserId} [{Kind}]: {Title}")]
+    public static partial void NotificationDispatched(ILogger logger, string userId, District50.Contracts.NotificationKind kind, string title);
 }

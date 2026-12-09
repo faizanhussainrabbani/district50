@@ -137,36 +137,43 @@ public sealed class InferenceDispatcher : BackgroundService
 
     private async Task RunWorkerAsync(CancellationToken stoppingToken)
     {
-        await foreach (var request in _channel.Reader.ReadAllAsync(stoppingToken))
+        try
         {
-            Interlocked.Decrement(ref _queuedCount);
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.DeliberationTimeoutSeconds)));
+            await foreach (var request in _channel.Reader.ReadAllAsync(stoppingToken))
+            {
+                Interlocked.Decrement(ref _queuedCount);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.DeliberationTimeoutSeconds)));
 
-            DeliberationResultDto result;
-            try
-            {
-                result = await _planner.PlanActionAsync(request, timeoutCts.Token);
-            }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
-            {
-                result = new DeliberationResultDto(request.RequestId, false, null, "INFERENCE_TIMEOUT");
-            }
-            catch (Exception ex)
-            {
-                GrainsLog.InferenceWorkerFailed(_logger, ex, request.ResidentId);
-                result = new DeliberationResultDto(request.RequestId, false, null, "INFERENCE_ERROR");
-            }
+                DeliberationResultDto result;
+                try
+                {
+                    result = await _planner.PlanActionAsync(request, timeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    result = new DeliberationResultDto(request.RequestId, false, null, "INFERENCE_TIMEOUT");
+                }
+                catch (Exception ex)
+                {
+                    GrainsLog.InferenceWorkerFailed(_logger, ex, request.ResidentId);
+                    result = new DeliberationResultDto(request.RequestId, false, null, "INFERENCE_ERROR");
+                }
 
-            try
-            {
-                var resident = _grainFactory.GetGrain<IResidentAgentGrain>(request.ResidentId);
-                await resident.ApplyDeliberationResultAsync(request.ExpectedStateVersion, result);
+                try
+                {
+                    var resident = _grainFactory.GetGrain<IResidentAgentGrain>(request.ResidentId);
+                    await resident.ApplyDeliberationResultAsync(request.ExpectedStateVersion, result);
+                }
+                catch (Exception ex)
+                {
+                    GrainsLog.DeliberationCallbackFailed(_logger, ex, request.ResidentId);
+                }
             }
-            catch (Exception ex)
-            {
-                GrainsLog.DeliberationCallbackFailed(_logger, ex, request.ResidentId);
-            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Graceful host shutdown
         }
     }
 }

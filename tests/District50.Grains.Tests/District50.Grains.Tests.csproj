@@ -7,10 +7,13 @@
     <ProjectReference Include="..\..\src\District50.Contracts\District50.Contracts.csproj" />
     <ProjectReference Include="..\..\src\District50.Domain\District50.Domain.csproj" />
     <ProjectReference Include="..\..\src\District50.Grains\District50.Grains.csproj" />
+    <ProjectReference Include="..\..\src\District50.Silo\District50.Silo.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="Microsoft.Orleans.TestingHost" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="coverlet.collector" />

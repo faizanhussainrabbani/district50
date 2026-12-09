@@ -3,6 +3,7 @@ using District50.Contracts.Grains;
 using District50.Contracts.Models;
 using District50.Domain.Clock;
 using District50.Domain.Economy;
+using District50.Grains.Notifications;
 using District50.Grains.Persistence;
 using Orleans;
 
@@ -13,7 +14,8 @@ namespace District50.Grains.Grains;
 /// </summary>
 internal sealed class WaitlistGrain(
     IDistrict50Repository repository,
-    ISimulationClock clock) : Grain, IWaitlistGrain
+    ISimulationClock clock,
+    IUserNotificationSink notifications) : Grain, IWaitlistGrain
 {
     private readonly List<WaitlistEntryDto> _entries = [];
 
@@ -34,7 +36,8 @@ internal sealed class WaitlistGrain(
         CraftSpecialty specialty,
         AestheticTag aesthetic,
         int preferredPlotId,
-        int priorityTier = 0)
+        int priorityTier = 0,
+        string? behavioralSeedSummary = null)
     {
         var shardId = this.GetPrimaryKeyString();
         await repository.EnsureUserAsync(userId, "local", priorityTier > 0 ? SubscriptionTier.Citizen : SubscriptionTier.Free);
@@ -61,7 +64,14 @@ internal sealed class WaitlistGrain(
 
                 // Initialize resident record first so PostgreSQL FK on plots.owner_resident_id is satisfied
                 var initRes = await residentGrain.InitializeAsync(
-                    userId, shardId, targetPlot.PlotId, displayName, specialty, aesthetic, $"Build a {aesthetic} home and collaborate with neighbors.");
+                    userId,
+                    shardId,
+                    targetPlot.PlotId,
+                    displayName,
+                    specialty,
+                    aesthetic,
+                    $"Build a {aesthetic} home and collaborate with neighbors.",
+                    behavioralSeedSummary);
 
                 if (!initRes.Succeeded)
                 {
@@ -138,6 +148,17 @@ internal sealed class WaitlistGrain(
         var idx = _entries.FindIndex(e => e.EntryId == next.EntryId);
         _entries[idx] = invited;
         await repository.SaveWaitlistEntryAsync(invited, shardId);
+
+        await notifications.EmitAsync(new UserNotificationDto(
+            Guid.NewGuid(),
+            invited.UserId,
+            shardId,
+            NotificationKind.WaitlistSeatInvite48h,
+            $"A Founding Seat Opened in {shardId}!",
+            "You are #1 on the waitlist! Claim your vacant residential plot within 48 hours before the invite cascades to the next person.",
+            IsRead: false,
+            now));
+
         return invited;
     }
 

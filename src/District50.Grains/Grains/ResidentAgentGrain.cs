@@ -7,6 +7,7 @@ using District50.Contracts.Models;
 using District50.Domain.Clock;
 using District50.Domain.Economy;
 using District50.Domain.Rules;
+using District50.Grains.Notifications;
 using District50.Grains.Persistence;
 using District50.Grains.Security;
 using District50.Grains.Vectors;
@@ -20,6 +21,7 @@ internal sealed class ResidentAgentGrain(
     Tier2WriteBehindChannel tier2Channel,
     ISimulationClock clock,
     InferenceOptions inferenceOptions,
+    IUserNotificationSink notifications,
     ILogger<ResidentAgentGrain> logger) : Grain, IResidentAgentGrain
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -36,6 +38,7 @@ internal sealed class ResidentAgentGrain(
     private int _highestWarningDaySent;
     private int _outgoingProposalsToday;
     private int _recapsRunToday;
+    private DateOnly _lastQuotaResetRealDayUtc;
     private Guid? _pendingDeliberationRequestId;
     private int _reservedDeliberationCp;
     private int _deliberationRetryCount;
@@ -55,6 +58,7 @@ internal sealed class ResidentAgentGrain(
             _highestWarningDaySent = stored.HighestWarningDaySent;
             _outgoingProposalsToday = stored.OutgoingProposalsToday;
             _recapsRunToday = stored.RecapsRunToday;
+            _lastQuotaResetRealDayUtc = DateOnly.FromDateTime(clock.RealWallClockUtc.UtcDateTime);
 
             _activeEscrows.Clear();
             foreach (var (pid, bundle) in stored.ActiveProposalEscrows)
@@ -101,7 +105,8 @@ internal sealed class ResidentAgentGrain(
         string displayName,
         CraftSpecialty specialty,
         AestheticTag aesthetic,
-        string initialStandingOrder)
+        string initialStandingOrder,
+        string? behavioralSeedSummary = null)
     {
         if (_snapshot is not null)
         {
@@ -112,7 +117,11 @@ internal sealed class ResidentAgentGrain(
 
         var pool = GrainFactory.GetGrain<IInferencePoolGrain>(0);
         var tasteVec = await pool.ComputeEmbeddingAsync($"{aesthetic} {specialty} {initialStandingOrder}", EmbeddingKind.Document);
-        var privateVec = await pool.ComputeEmbeddingAsync($"private:{userId}:{aesthetic}", EmbeddingKind.Document);
+        // Raw behavioralSeedSummary is vectorized strictly into server-only private_match_vec and immediately discarded (FR-01, FR-04).
+        var privateSeed = string.IsNullOrWhiteSpace(behavioralSeedSummary)
+            ? $"private:{userId}:{aesthetic}"
+            : $"private:{aesthetic}:{behavioralSeedSummary}";
+        var privateVec = await pool.ComputeEmbeddingAsync(privateSeed, EmbeddingKind.Document);
         _vectors = new ResidentPrivateVectors(tasteVec, privateVec);
 
         _ledger = ResourceLedger.CreateWithWelcomeKit(specialty);
@@ -125,6 +134,7 @@ internal sealed class ResidentAgentGrain(
             _directives.Add(standingDirective);
         }
 
+        _lastQuotaResetRealDayUtc = DateOnly.FromDateTime(clock.RealWallClockUtc.UtcDateTime);
         _snapshot = new ResidentSnapshotDto(
             this.GetPrimaryKeyString(),
             userId,
@@ -138,7 +148,7 @@ internal sealed class ResidentAgentGrain(
             ResidentStatus.Active,
             AgentActivityStatus.Idle,
             StateVersion: 1,
-            clock.CurrentUtc,
+            clock.RealWallClockUtc,
             _ledger.ToBalanceDtos(),
             _directives.ToArray());
 
@@ -166,7 +176,7 @@ internal sealed class ResidentAgentGrain(
         {
             Status = reactivatedStatus,
             ActivityStatus = reactivatedActivity,
-            LastHumanCheckinAt = clock.CurrentUtc,
+            LastHumanCheckinAt = clock.RealWallClockUtc,
             StateVersion = _snapshot.StateVersion + 1
         };
 
@@ -202,7 +212,7 @@ internal sealed class ResidentAgentGrain(
         _snapshot = _snapshot with
         {
             DirectivesUsedToday = nextUsed,
-            LastHumanCheckinAt = clock.CurrentUtc,
+            LastHumanCheckinAt = clock.RealWallClockUtc,
             ActiveDirectives = _directives.ToArray(),
             StateVersion = _snapshot.StateVersion + 1
         };
@@ -244,10 +254,33 @@ internal sealed class ResidentAgentGrain(
 
         _snapshot = _snapshot with
         {
-            LastHumanCheckinAt = clock.CurrentUtc,
+            LastHumanCheckinAt = clock.RealWallClockUtc,
             StateVersion = _snapshot.StateVersion + 1
         };
         await PersistTier1StateAsync();
+        return CommandResult.Ok();
+    }
+
+    public async Task<CommandResult> EnqueueEscalationAsync(HumanEscalationDto escalation)
+    {
+        ArgumentNullException.ThrowIfNull(escalation);
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        _escalations[escalation.EscalationId] = escalation;
+        await repository.SaveEscalationAsync(escalation);
+        await notifications.EmitAsync(new UserNotificationDto(
+            Guid.NewGuid(),
+            _snapshot.UserId,
+            _snapshot.ShardId,
+            NotificationKind.DecisionCardPending,
+            $"Action Needed: {escalation.CardType}",
+            "Your agent queued a high-stakes civic decision card awaiting your human ratification.",
+            IsRead: false,
+            clock.CurrentUtc));
+
         return CommandResult.Ok();
     }
 
@@ -544,9 +577,16 @@ internal sealed class ResidentAgentGrain(
             }
         }
 
-        // 2. Daily rollover (00:00 UTC): refill CP to 10 (zero rollover), reset daily quotas, evaluate inactivity
-        if (isDayRollover)
+        // 2. Real-time wall-clock UTC day rollover ONLY (strictly decoupled from accelerated 24-min world tempo!):
+        //    - Guarantees NFR-07 hard cost firewall (<= 14 inferences/resident/real 24h) even at 60x world speed
+        //    - Guarantees FR-11 inactivity reclamation runs strictly in real calendar days (never overnight!)
+        var currentRealUtc = clock.RealWallClockUtc;
+        var currentRealDay = DateOnly.FromDateTime(currentRealUtc.UtcDateTime);
+        var isRealDayRollover = currentRealDay > _lastQuotaResetRealDayUtc;
+
+        if (isRealDayRollover || (isDayRollover && clock is VirtualSimulationClock))
         {
+            _lastQuotaResetRealDayUtc = currentRealDay;
             _outgoingProposalsToday = 0;
             _recapsRunToday = 0;
 
@@ -562,13 +602,22 @@ internal sealed class ResidentAgentGrain(
                 _snapshot.Status,
                 _subscriptionTier,
                 _snapshot.LastHumanCheckinAt,
-                clock.GetUtcAtTick(tickNumber),
+                currentRealUtc,
                 _highestWarningDaySent);
 
             switch (inactivity.Action)
             {
                 case InactivityAction.SendWarningDay10:
                     _highestWarningDaySent = InactivityLifecyclePolicy.Warning1DayThreshold;
+                    await notifications.EmitAsync(new UserNotificationDto(
+                        Guid.NewGuid(),
+                        _snapshot.UserId,
+                        _snapshot.ShardId,
+                        NotificationKind.InactivityWarningDay10,
+                        "Your neighbors miss you (Day 10 Check-in)",
+                        $"Plot #{_snapshot.OwnedPlotId} has been quiet for 10 real days. Check in within 4 days before entering Vacation Mode.",
+                        IsRead: false,
+                        currentRealUtc));
                     break;
 
                 case InactivityAction.TransitionToVacationModeDay14:
@@ -584,10 +633,28 @@ internal sealed class ResidentAgentGrain(
                         Status = ResidentStatus.VacationMode,
                         ActivityStatus = AgentActivityStatus.Vacation
                     };
+                    await notifications.EmitAsync(new UserNotificationDto(
+                        Guid.NewGuid(),
+                        _snapshot.UserId,
+                        _snapshot.ShardId,
+                        NotificationKind.VacationModeDay14,
+                        "Vacation Mode Enabled (Day 14)",
+                        $"Plot #{_snapshot.OwnedPlotId} entered Vacation Mode. Passive production is paused and open escrows were refunded. Check in before Day {inactivity.ReclamationThresholdDays} to keep your seat.",
+                        IsRead: false,
+                        currentRealUtc));
                     break;
 
                 case InactivityAction.SendFinalWarningDay19:
                     _highestWarningDaySent = inactivity.ReclamationThresholdDays - 2;
+                    await notifications.EmitAsync(new UserNotificationDto(
+                        Guid.NewGuid(),
+                        _snapshot.UserId,
+                        _snapshot.ShardId,
+                        NotificationKind.FinalWarningDay19,
+                        $"Final 48h Reclamation Notice (Day {inactivity.ReclamationThresholdDays - 2})",
+                        $"Check in within 48 hours or Plot #{_snapshot.OwnedPlotId} will be archived to the Neighborhood Museum and offered to Waitlist #1.",
+                        IsRead: false,
+                        currentRealUtc));
                     break;
 
                 case InactivityAction.ArchiveAndReclaim:
@@ -605,6 +672,43 @@ internal sealed class ResidentAgentGrain(
             };
             await PersistTier1StateAsync();
         }
+    }
+
+    public async Task<CommandResult> SpendCivicEnergyAsync(int amount, string reason)
+    {
+        if (_snapshot is null)
+        {
+            return CommandResult.Fail("NOT_INITIALIZED", "Resident is not initialized.");
+        }
+
+        if (amount <= 0)
+        {
+            return CommandResult.Fail("INVALID_CP_AMOUNT", "Civic Energy spend must be positive.");
+        }
+
+        if (_snapshot.Status != ResidentStatus.Active)
+        {
+            return CommandResult.Fail("RESIDENT_NOT_ACTIVE", $"Cannot spend Civic Energy while status is {_snapshot.Status}.");
+        }
+
+        if (_snapshot.CivicEnergy < amount)
+        {
+            return CommandResult.Fail("INSUFFICIENT_CIVIC_ENERGY", $"Insufficient Civic Energy ({_snapshot.CivicEnergy} remaining; refills on real UTC day rollover per NFR-07).");
+        }
+
+        _snapshot = _snapshot with
+        {
+            CivicEnergy = _snapshot.CivicEnergy - amount,
+            StateVersion = _snapshot.StateVersion + 1
+        };
+
+        await PersistTier1StateAsync();
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            await RecordMemoryAsync("AGENT_TURN", reason, 0.45f);
+        }
+
+        return CommandResult.Ok();
     }
 
     private async Task ExecuteValidatedActionAsync(AgentDecisionEnvelope decision)
@@ -674,8 +778,8 @@ internal sealed class ResidentAgentGrain(
                 _snapshot.UserId,
                 JsonSerializer.Serialize(plotSnap, JsonOptions));
 
-            var neighborhood = GrainFactory.GetGrain<INeighborhoodGrain>(_snapshot.ShardId);
-            await neighborhood.ReleaseResidentSeatAsync(_snapshot.ResidentId, plotId);
+            // Reclaim plot directly on leaf IPlotGrain (never re-enter INeighborhoodGrain during OnShardTickAsync -> preserves ADR-001 acyclic call graph!)
+            await plotGrain.ReclaimToVacantAsync(_snapshot.ResidentId);
         }
 
         _snapshot = _snapshot with
@@ -688,6 +792,16 @@ internal sealed class ResidentAgentGrain(
         };
 
         await PersistTier1StateAsync();
+
+        await notifications.EmitAsync(new UserNotificationDto(
+            Guid.NewGuid(),
+            _snapshot.UserId,
+            _snapshot.ShardId,
+            NotificationKind.PlotReclaimedDay21,
+            "Plot Archived to Neighborhood Museum",
+            "Your inactive plot was preserved in the Neighborhood Museum and released for Waitlist #1. Any completed co-owned landmarks remain preserved under Emeritus status.",
+            IsRead: false,
+            clock.GetUtcAtTick(tickNumber)));
 
         var waitlist = GrainFactory.GetGrain<IWaitlistGrain>(_snapshot.ShardId);
         await waitlist.NotifySeatVacatedAsync(tickNumber);

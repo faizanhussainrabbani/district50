@@ -2,6 +2,7 @@ using District50.Contracts.Inference;
 using District50.Domain.Clock;
 using District50.Grains.Grains;
 using District50.Grains.Inference;
+using District50.Grains.Notifications;
 using District50.Grains.Persistence;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -65,11 +66,12 @@ public static class District50GrainsServiceCollectionExtensions
 
         if (!useVirtualClock)
         {
-            services.AddSingleton<ISimulationClock, LiveSimulationClock>();
+            services.AddSingleton<ISimulationClock>(_ => new LiveSimulationClock(tempo: neighborhoodOptions.TempoPreset));
         }
 
         services.TryAddSingleton<IAgentPlanner, DeterministicMockPlanner>();
         services.TryAddSingleton<ITextEmbedder, DeterministicMockEmbedder>();
+        services.TryAddSingleton<IUserNotificationSink, InMemoryUserNotificationSink>();
 
         services.AddSingleton<Tier2WriteBehindChannel>();
         services.AddHostedService(sp => sp.GetRequiredService<Tier2WriteBehindChannel>());

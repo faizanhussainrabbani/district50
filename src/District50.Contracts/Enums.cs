@@ -350,3 +350,38 @@ public enum EmbeddingKind
     [JsonStringEnumMemberName("QUERY")]
     Query
 }
+
+[JsonConverter(typeof(JsonStringEnumConverter<NotificationKind>))]
+public enum NotificationKind
+{
+    [JsonStringEnumMemberName("INACTIVITY_WARNING_DAY_10")]
+    InactivityWarningDay10,
+
+    [JsonStringEnumMemberName("VACATION_MODE_DAY_14")]
+    VacationModeDay14,
+
+    [JsonStringEnumMemberName("FINAL_WARNING_DAY_19")]
+    FinalWarningDay19,
+
+    [JsonStringEnumMemberName("PLOT_RECLAIMED_DAY_21")]
+    PlotReclaimedDay21,
+
+    [JsonStringEnumMemberName("WAITLIST_SEAT_INVITE_48H")]
+    WaitlistSeatInvite48h,
+
+    [JsonStringEnumMemberName("DECISION_CARD_PENDING")]
+    DecisionCardPending,
+
+    [JsonStringEnumMemberName("LANDMARK_COMPLETED")]
+    LandmarkCompleted
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<ShardTempoPreset>))]
+public enum ShardTempoPreset
+{
+    [JsonStringEnumMemberName("LIVE_24_MIN_DAY")]
+    Live24MinDay,
+
+    [JsonStringEnumMemberName("COZY_24_HOUR_DAY")]
+    Cozy24HourDay
+}

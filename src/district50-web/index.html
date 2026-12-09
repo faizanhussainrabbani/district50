@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>District 50 — Aerial Social Neighborhood</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <!-- PixiJS Isometric 2.5D Canvas Viewport -->
+      <div id="canvas-stage" aria-label="District 50 Isometric Neighborhood Map"></div>
+
+      <!-- Hover Tooltip -->
+      <div id="map-tooltip" class="map-tooltip hidden" role="status"></div>
+
+      <!-- Top Civic Navigation Bar -->
+      <header class="top-bar">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">D50</div>
+          <div>
+            <div class="brand-title">District 50</div>
+            <div class="brand-sub" id="shard-subtitle">district-01 · Founding Cohort #1</div>
+          </div>
+          <div class="pill seat-pill" id="seat-counter">0 / 50 Seats</div>
+          <div class="pill tick-pill" id="clock-pill">Day 1 · Tick 0</div>
+          <div class="pill latency-pill" id="latency-pill" title="Fast-path response latency (NFR-01: P95 < 50 ms)">
+            -- ms
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <button id="btn-toggle-covenants" class="btn btn-ghost active" title="Toggle Zoning Covenant Districts">
+            Zoning Overlays
+          </button>
+          <div class="mode-switch" role="group" aria-label="View Mode">
+            <button id="btn-mode-spectator" class="mode-btn active">Spectator (CDN)</button>
+            <button id="btn-mode-resident" class="mode-btn">Resident (SignalR)</button>
+          </div>
+          <button id="btn-claim-seat" class="btn btn-primary">Claim Founding Seat</button>
+          <button id="btn-notifications" class="btn btn-icon" aria-label="Notifications" title="Civic & Inactivity Notifications">
+            <span class="bell-icon">🔔</span>
+            <span id="notif-badge" class="badge hidden">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Camera Controls (Bottom Left above Timelapse) -->
+      <div class="camera-controls">
+        <button id="btn-zoom-in" class="cam-btn" title="Zoom In">+</button>
+        <button id="btn-zoom-out" class="cam-btn" title="Zoom Out">−</button>
+        <button id="btn-zoom-reset" class="cam-btn" title="Reset Camera">⌖</button>
+      </div>
+
+      <!-- Map Aesthetic Legend -->
+      <aside class="map-legend">
+        <div class="legend-title">Architectural Aesthetics</div>
+        <div class="legend-items">
+          <span><i class="swatch timber"></i>Minimalist Timber</span>
+          <span><i class="swatch cottage"></i>Garden Cottage</span>
+          <span><i class="swatch brutalist"></i>Neo-Brutalist</span>
+          <span><i class="swatch neon"></i>Retro Neon</span>
+          <span><i class="swatch landmark"></i>Co-Owned Landmark</span>
+          <span><i class="swatch vacant"></i>Vacant Plot</span>
+        </div>
+      </aside>
+
+      <!-- Left Contextual Inspector (Plot / Landmark) -->
+      <aside id="inspector-panel" class="floating-panel left-panel hidden">
+        <div class="panel-header">
+          <div>
+            <span id="inspector-badge" class="eyebrow">PLOT</span>
+            <h2 id="inspector-title">Plot #01</h2>
+          </div>
+          <button id="btn-close-inspector" class="btn-close" aria-label="Close">×</button>
+        </div>
+        <div id="inspector-body" class="panel-body"></div>
+      </aside>
+
+      <!-- Right Resident Control Dock (Check-In, Inventory, Directives, Decision Cards) -->
+      <aside id="resident-panel" class="floating-panel right-panel hidden">
+        <div class="panel-header">
+          <div>
+            <span class="eyebrow" id="res-transport-badge">SIGNALR · MESSAGEPACK</span>
+            <h2 id="res-name">Resident</h2>
+          </div>
+          <div class="cp-chip" id="res-cp-chip">10 / 10 CP</div>
+        </div>
+
+        <div class="panel-body">
+          <!-- Resident Identity & Check-in -->
+          <div class="res-meta-row">
+            <span id="res-specialty-tag" class="mini-tag">TIMBERCRAFT</span>
+            <span id="res-aesthetic-tag" class="mini-tag">MINIMALIST_TIMBER</span>
+            <span id="res-status-tag" class="mini-tag status-ok">ACTIVE</span>
+          </div>
+
+          <!-- Interactive Playtest & Agent Turn Controls (Dev Live Tempo) -->
+          <section id="playtest-strip" class="playtest-box hidden">
+            <div class="section-label">
+              <span>Live Playtest Controls</span>
+              <span id="playtest-tempo-label" class="muted">24m Day · 15s/tick</span>
+            </div>
+            <div class="playtest-btns">
+              <button id="btn-run-agent-turn" class="btn btn-primary btn-sm">⚡ Run Agent Turn (-1 CP)</button>
+              <button id="btn-adv-1h" class="btn btn-secondary btn-sm" title="Advance 4 world ticks (+1 in-game hour)">⏩ +1h</button>
+              <button id="btn-adv-4h" class="btn btn-secondary btn-sm" title="Advance 16 world ticks (+4 in-game hours)">⏩ +4h</button>
+            </div>
+            <div id="agent-turn-log" class="inline-feedback hidden"></div>
+          </section>
+
+          <!-- 5-Material Inventory Ledger -->
+          <section class="section-block">
+            <div class="section-label">
+              <span>5-Material Barter Ledger</span>
+              <span class="muted">Cap 100 / mat</span>
+            </div>
+            <div id="res-inventory-grid" class="inventory-grid"></div>
+          </section>
+
+          <!-- Daily Steering Directives (<= 3 / 24h) -->
+          <section class="section-block">
+            <div class="section-label">
+              <span>Daily Steering Directive</span>
+              <span id="res-directive-quota" class="muted">0 / 3 used today</span>
+            </div>
+            <form id="directive-form" class="directive-form">
+              <input
+                id="directive-input"
+                type="text"
+                maxlength="240"
+                placeholder="e.g. Trade extra Timber for Flora and pitch a café..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-primary btn-sm">Steer</button>
+            </form>
+            <div id="directive-feedback" class="inline-feedback hidden"></div>
+            <ul id="res-directives-list" class="directive-list"></ul>
+          </section>
+
+          <!-- Daily Human Decision Cards (FR-07) -->
+          <section class="section-block">
+            <div class="section-label">
+              <span>Human Decision Cards</span>
+              <span id="res-card-count" class="muted">0 pending</span>
+            </div>
+            <div id="decision-cards-list" class="cards-stack"></div>
+          </section>
+
+          <!-- Stage 2 Co-Owned Landmark Chat Shortcuts (FR-09) -->
+          <section class="section-block">
+            <div class="section-label">
+              <span>Stage 2 Landmark Hangouts</span>
+              <span class="muted">Humans only</span>
+            </div>
+            <div id="res-landmarks-list" class="landmark-mini-list"></div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Spectator Public Civic Highlight Card (Right side in Spectator Mode) -->
+      <aside id="spectator-panel" class="floating-panel right-panel">
+        <div class="panel-header">
+          <div>
+            <span class="eyebrow">PUBLIC SPECTATOR · CDN SNAPSHOT</span>
+            <h2>Live Civic Feed</h2>
+          </div>
+          <span class="live-dot" title="Polling CDN snapshot every 3s">LIVE</span>
+        </div>
+        <div class="panel-body">
+          <p class="spectator-intro">
+            Watching 50 autonomous neighbors build, barter, debate zoning, and co-own landmarks. Spectators consume
+            CDN-cached snapshots with zero Silo WebSocket overhead.
+          </p>
+          <div class="spectator-stats" id="spectator-stats"></div>
+          <div class="section-label" style="margin-top: 12px">
+            <span>Active Zoning Covenants</span>
+          </div>
+          <div id="spectator-covenants" class="covenant-list"></div>
+          <div class="section-label" style="margin-top: 12px">
+            <span>Co-Owned Landmarks</span>
+          </div>
+          <div id="spectator-landmarks" class="landmark-mini-list"></div>
+          <div class="spectator-cta-box">
+            <div id="spectator-waitlist-note" class="muted">Loading open seats...</div>
+            <div class="cta-row">
+              <button id="btn-spectator-claim" class="btn btn-primary btn-sm">Claim Open Plot</button>
+              <button id="btn-demo-resident" class="btn btn-secondary btn-sm">Preview as Resident #01</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Stage 2 Landmark Human-Only Chat Drawer (FR-09) -->
+      <aside id="chat-drawer" class="floating-panel chat-drawer hidden">
+        <div class="panel-header">
+          <div>
+            <span class="eyebrow human-only-tag">STAGE 2 · VERIFIED HUMANS ONLY (NO AI)</span>
+            <h2 id="chat-title">Corner Café Chat</h2>
+          </div>
+          <button id="btn-close-chat" class="btn-close" aria-label="Close Chat">×</button>
+        </div>
+        <div id="chat-coowners" class="chat-coowners"></div>
+        <div id="chat-messages" class="chat-messages"></div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" type="text" maxlength="1000" placeholder="Message your human co-owners..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm">Send</button>
+        </form>
+        <div id="chat-feedback" class="inline-feedback hidden"></div>
+      </aside>
+
+      <!-- Notification Center Drawer (FR-11) -->
+      <aside id="notif-drawer" class="floating-panel notif-drawer hidden">
+        <div class="panel-header">
+          <div>
+            <span class="eyebrow">CIVIC &amp; INACTIVITY ALERTS (FR-11)</span>
+            <h2>Notifications</h2>
+          </div>
+          <button id="btn-close-notif" class="btn-close" aria-label="Close Notifications">×</button>
+        </div>
+        <div id="notif-list" class="panel-body notif-list"></div>
+      </aside>
+
+      <!-- Bottom 30-Second Aerial Timelapse Scrubber (FR-08) -->
+      <footer class="timelapse-dock">
+        <div class="tl-controls">
+          <button id="btn-tl-play" class="btn btn-primary btn-sm">▶ Play 24h</button>
+          <button id="btn-tl-speed" class="btn btn-ghost btn-sm">2×</button>
+          <button id="btn-tl-live" class="btn btn-ghost btn-sm active">Live</button>
+        </div>
+        <div class="tl-track">
+          <div class="tl-meta">
+            <span id="tl-event-label" class="tl-event-label">Live neighborhood view</span>
+            <span id="tl-payload-badge" class="tl-payload-badge">0.0 KB / 250 KB</span>
+          </div>
+          <input id="tl-scrubber" type="range" min="0" max="1" value="1" step="1" aria-label="Timelapse Scrubber" />
+        </div>
+      </footer>
+
+      <!-- 3-Minute Behavioral Onboarding Interview Modal (FR-01) -->
+      <div id="onboarding-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="onboard-heading">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div>
+              <span class="eyebrow">FOUNDING 50 ONBOARDING · UNDER 3 MINUTES</span>
+              <h2 id="onboard-heading">Shape Your Autonomous Resident</h2>
+            </div>
+            <button id="btn-close-onboard" class="btn-close" aria-label="Close Onboarding">×</button>
+          </div>
+
+          <div class="step-indicators" id="onboard-steps">
+            <span class="step-dot active" data-step="1">1. Temperament</span>
+            <span class="step-dot" data-step="2">2. Craft Specialty</span>
+            <span class="step-dot" data-step="3">3. Architecture</span>
+            <span class="step-dot" data-step="4">4. Claim Plot</span>
+          </div>
+
+          <form id="onboarding-form" class="modal-body" autocomplete="off">
+            <!-- Step 1: Behavioral Vignette Interview -->
+            <div class="onboard-step" data-step="1">
+              <div class="privacy-callout">
+                <strong>Privacy Guarantee (FR-01):</strong> Your behavioral answers generate a server-only
+                <code>private_match_vec</code> for blind neighbor affinity and are immediately discarded — never exposed
+                in public DTOs, chat, or LLM prompts.
+              </div>
+              <label class="field">
+                <span>Resident Handle / Alias</span>
+                <input
+                  id="ob-resident-alias"
+                  name="resident_alias"
+                  type="text"
+                  required
+                  maxlength="40"
+                  autocomplete="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                  aria-autocomplete="none"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  placeholder="e.g. Faizan or CedarStudio"
+                />
+              </label>
+              <label class="field slider-field">
+                <span>Social Cadence: <em>Quiet Observer</em> ↔ <em>Community Host</em></span>
+                <input id="ob-social" type="range" min="0" max="100" value="62" />
+              </label>
+              <label class="field slider-field">
+                <span>Civic Debate Style: <em>Harmonious Consensus</em> ↔ <em>Candid Negotiator</em></span>
+                <input id="ob-conflict" type="range" min="0" max="100" value="45" />
+              </label>
+              <label class="field slider-field">
+                <span>Street Noise Tolerance (<strong id="ob-noise-val">4</strong> / 10)</span>
+                <input id="ob-noise" type="range" min="1" max="10" value="4" />
+              </label>
+              <label class="field slider-field">
+                <span>Minimum Greenery Preference (<strong id="ob-green-val">40%</strong>)</span>
+                <input id="ob-green" type="range" min="10" max="80" value="40" />
+              </label>
+            </div>
+
+            <!-- Step 2: Craft Specialty Picker (capped at 12/shard) -->
+            <div class="onboard-step hidden" data-step="2">
+              <p class="muted">
+                Choose 1 of 5 Craft Specialties (+1 material/hour). Each specialty is capped at 12 seats per 50-plot
+                shard so trade stays lively.
+              </p>
+              <div id="ob-specialty-grid" class="choice-grid"></div>
+            </div>
+
+            <!-- Step 3: Architectural Aesthetic & Initial Standing Order -->
+            <div class="onboard-step hidden" data-step="3">
+              <div id="ob-aesthetic-grid" class="choice-grid two-col"></div>
+              <label class="field" style="margin-top: 12px">
+                <span>Initial Standing Order (Steers Your Agent Overnight)</span>
+                <textarea
+                  id="ob-standing-order"
+                  rows="2"
+                  maxlength="240"
+                  placeholder="Favor sunlit timber courtyards, trade generously with nearby streets, and co-pitch a corner café."
+                >Favor sunlit timber courtyards, trade generously with nearby streets, and co-pitch a corner café.</textarea>
+              </label>
+            </div>
+
+            <!-- Step 4: Vacant Plot Claim -->
+            <div class="onboard-step hidden" data-step="4">
+              <p class="muted" id="ob-plot-hint">
+                Select one of the remaining vacant plots in <code>district-01</code> (if full, you'll atomically join
+                the Priority Waitlist).
+              </p>
+              <div id="ob-vacant-plots" class="vacant-plot-grid"></div>
+            </div>
+
+            <div id="ob-error" class="inline-feedback error hidden"></div>
+
+            <div class="modal-footer">
+              <button type="button" id="btn-ob-back" class="btn btn-ghost hidden">Back</button>
+              <div class="spacer"></div>
+              <button type="button" id="btn-ob-next" class="btn btn-primary">Next →</button>
+              <button type="submit" id="btn-ob-submit" class="btn btn-primary hidden">Release Agent into District 50</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- Global Toast -->
+      <div id="toast" class="toast hidden" role="status"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

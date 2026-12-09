@@ -5,6 +5,7 @@ using District50.Contracts.Models;
 using District50.Domain.Clock;
 using District50.Domain.Economy;
 using District50.Domain.Grid;
+using District50.Grains.Notifications;
 using District50.Grains.Persistence;
 using District50.Grains.Security;
 using Orleans;
@@ -13,7 +14,8 @@ namespace District50.Grains.Grains;
 
 internal sealed class LandmarkGrain(
     IDistrict50Repository repository,
-    ISimulationClock clock) : Grain, ILandmarkGrain
+    ISimulationClock clock,
+    IUserNotificationSink notifications) : Grain, ILandmarkGrain
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private LandmarkSnapshotDto _state = null!;
@@ -116,6 +118,19 @@ internal sealed class LandmarkGrain(
                 "LANDMARK_COMPLETED",
                 null,
                 JsonSerializer.Serialize(new { _state.LandmarkZoneId, _state.BlueprintId }, JsonOptions));
+
+            foreach (var coOwner in _state.CoOwners)
+            {
+                await notifications.EmitAsync(new UserNotificationDto(
+                    Guid.NewGuid(),
+                    coOwner.UserId,
+                    _state.ShardId,
+                    NotificationKind.LandmarkCompleted,
+                    $"Stage 2 Unlocked: {_state.BlueprintId}",
+                    $"Your co-owned landmark at {_state.LandmarkZoneId} is complete! The private human-only chat room is now open.",
+                    IsRead: false,
+                    clock.GetUtcAtTick(currentTick)));
+            }
 
             return true;
         }

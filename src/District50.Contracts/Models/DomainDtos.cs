@@ -235,3 +235,52 @@ public sealed record TimelapseResponseDto(
     [property: Id(1)] long FromTick,
     [property: Id(2)] long ToTick,
     [property: Id(3)] IReadOnlyList<TimelapseDeltaDto> Deltas);
+
+[GenerateSerializer]
+[Alias("District50.Contracts.Models.UserNotificationDto")]
+public sealed record UserNotificationDto(
+    [property: Id(0)] Guid NotificationId,
+    [property: Id(1)] string UserId,
+    [property: Id(2)] string ShardId,
+    [property: Id(3)] NotificationKind Kind,
+    [property: Id(4)] string Title,
+    [property: Id(5)] string Body,
+    [property: Id(6)] bool IsRead,
+    [property: Id(7)] DateTimeOffset CreatedAt);
+
+[GenerateSerializer]
+[Alias("District50.Contracts.Models.SpecialtyAvailabilityDto")]
+public sealed record SpecialtyAvailabilityDto(
+    [property: Id(0)] CraftSpecialty Specialty,
+    [property: Id(1)] ResourceType ProducedResource,
+    [property: Id(2)] int OccupiedSeats,
+    [property: Id(3)] int MaxSeats,
+    [property: Id(4)] bool IsAvailable,
+    [property: Id(5)] bool ShowScarcityBadge);
+
+[GenerateSerializer]
+[Alias("District50.Contracts.Models.OnboardingInterviewRequestDto")]
+public sealed record OnboardingInterviewRequestDto(
+    [property: Id(0)] string UserId,
+    [property: Id(1)] string DisplayName,
+    [property: Id(2)] CraftSpecialty Specialty,
+    [property: Id(3)] AestheticTag Aesthetic,
+    [property: Id(4)] int PreferredPlotId,
+    [property: Id(5)] string StandingOrder,
+    [property: Id(6)] double SocialCadence,
+    [property: Id(7)] double ConflictTolerance,
+    [property: Id(8)] int MaxNoiseTolerance,
+    [property: Id(9)] double MinGreenRatio,
+    [property: Id(10)] int PriorityTier = 0);
+
+[GenerateSerializer]
+[Alias("District50.Contracts.Models.ChatModerationReportDto")]
+public sealed record ChatModerationReportDto(
+    [property: Id(0)] Guid ReportId,
+    [property: Id(1)] string ShardId,
+    [property: Id(2)] string LandmarkZoneId,
+    [property: Id(3)] Guid MessageId,
+    [property: Id(4)] string ReporterUserId,
+    [property: Id(5)] string TargetUserId,
+    [property: Id(6)] string Reason,
+    [property: Id(7)] DateTimeOffset CreatedAt);

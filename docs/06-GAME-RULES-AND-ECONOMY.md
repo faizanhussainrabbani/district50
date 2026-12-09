@@ -18,10 +18,11 @@ All simulation state progression is driven by discrete **virtual ticks** rather 
 
 | Parameter | Value | Notes |
 |---|---|---|
-| **Tick Duration (Live Mode)** | `15 real minutes` (`1 tick`) | Driven by a single Orleans Reminder per shard on `INeighborhoodGrain`. |
-| **Ticks per In-Game Day** | `96 ticks` (`24 hours`) | Day rollover occurs at `tick % 96 == 0` (`00:00 UTC` in live mode). |
+| **Shard Tempo Preset — Live (`LIVE_24_MIN_DAY`)** | `15 real seconds` (`1 tick` = 15 in-game min) | **24 real minutes = 24 in-game hours** (`96 ticks`, 60× speed). Tier-1 house builds in 4 min; Landmarks build in 12–16 min. Driven by Orleans `RegisterGrainTimer` + 5-min Reminder keep-alive. |
+| **Shard Tempo Preset — Cozy (`COZY_24_HOUR_DAY`)** | `15 real minutes` (`1 tick` = 15 in-game min) | **24 real hours = 24 in-game hours** (`96 ticks`, 1× ambient daily check-in mode). Driven by a single Orleans Reminder on `INeighborhoodGrain`. |
+| **Ticks per In-Game Day** | `96 ticks` (`24 in-game hours`) | Governs deterministic zero-GPU world progression: passive production (`+1` / 4 ticks), residential & landmark build timers, day/night sky cycle, and timelapse events. |
+| **Real Wall-Clock Decoupling (`RealWallClockUtc`)** | Authoritative real UTC calendar day | **Strictly decoupled from accelerated world tempo:** `NFR-07` daily LLM/CP quota (`10 CP`, `<= 3` directives, `<= 1` recap -> `<= 14` inferences/real 24h) and `FR-11` inactivity lifecycle (Day 10 / 14 / 19 / 21 real calendar days) NEVER accelerate with 24-minute world days. |
 | **7-Day Headless Eval Horizon** | `672 ticks` | `District50.HeadlessSim` advances ticks unthrottled (CPU/GPU-bound, not wall-clock-bound). |
-| **Timezone Convention** | Shard canonical UTC | Daily CP refill, inactivity counters, and overnight recaps fire at `00:00 UTC`. Clients localize UI timestamps and notification windows. |
 
 ---
 
