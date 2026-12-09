@@ -1,0 +1,34 @@
+# .NET / C#
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.log
+*.nupkg
+*.snupkg
+TestResults/
+coverage/
+artifacts/
+
+# IDEs & Editors
+.vs/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Environment & Secrets
+.env
+.env.local
+*.secrets.json
+appsettings.Local.json
+
+# Self-Hosted Model Weights & Local Caches
+/models/
+*.gguf
+*.onnx
+*.onnx_data
+*.safetensors
+.hf_cache/

@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\District50.Contracts\District50.Contracts.csproj" />
+  </ItemGroup>
+</Project>
