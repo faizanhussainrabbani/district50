@@ -8,6 +8,7 @@
     <ProjectReference Include="..\..\src\District50.Domain\District50.Domain.csproj" />
     <ProjectReference Include="..\..\src\District50.Grains\District50.Grains.csproj" />
     <ProjectReference Include="..\..\src\District50.AI\District50.AI.csproj" />
+    <ProjectReference Include="..\..\src\District50.HeadlessSim\District50.HeadlessSim.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
