@@ -247,6 +247,74 @@ export interface AgentTurnOutcome {
   resourceDeltas?: Partial<Record<ResourceType, number>> | null;
 }
 
+export interface AgentSpeechEvent {
+  eventId: string;
+  shardId: string;
+  residentId: string;
+  displayName: string;
+  plotId: number | null;
+  thought: string;
+  mood: string;
+  actionType: string;
+  targetPlotId: number | null;
+  createdAt: string;
+}
+
+export interface TradeArcEvent {
+  fromPlotId: number;
+  toPlotId: number;
+  fromName: string;
+  toName: string;
+  offerLabel: string;
+  requestLabel: string;
+}
+
+export interface GazetteHighlight {
+  text: string;
+  focusPlotId: number | null;
+  focusLandmarkZoneId: string | null;
+}
+
+export interface CivicSeasonState {
+  shardId: string;
+  seasonNumber: number;
+  title: string;
+  theme: string;
+  description: string;
+  progressPoints: number;
+  goalPoints: number;
+  landmarksUpgraded: number;
+  landmarkLevels: Record<string, number>;
+  activeVisualEffect: string;
+}
+
+export interface MorningGazette {
+  shardId: string;
+  residentId: string;
+  dayNumber: number;
+  headline: string;
+  highlights: GazetteHighlight[];
+  suggestedHumanFocus: string;
+  poweredByGemma4: boolean;
+  season: CivicSeasonState;
+  generatedAt: string;
+}
+
+export interface NeighborSpark {
+  neighborResidentId: string;
+  neighborUserId: string;
+  displayName: string;
+  plotId: number | null;
+  specialty: CraftSpecialty;
+  aesthetic: AestheticTag;
+  rapportPercent: number;
+  stageLabel: string;
+  sharedStory: string;
+  icebreakerPrompt: string;
+  sharedLandmarkZoneId: string | null;
+  sharedLandmarkTitle: string | null;
+}
+
 // ── Normalizers for HTTP JSON (camelCase + string enums) & SignalR MessagePack (PascalCase + numeric enums) ──
 
 const SPECIALTIES: CraftSpecialty[] = [

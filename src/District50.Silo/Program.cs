@@ -140,6 +140,7 @@ else
 
 builder.Services.AddSingleton(sp => new ChatModerationService(sp.GetService<NpgsqlDataSource>()));
 builder.Services.AddSingleton<FoundingNeighborhoodSeeder>();
+builder.Services.AddSingleton<NeighborhoodStoryEngine>();
 builder.Services.AddSingleton<LiveNeighborhoodCoordinator>();
 if (enableLiveTickReminder)
 {
@@ -432,6 +433,12 @@ app.MapGet("/api/shards/{shardId}/tempo", (string shardId, NeighborhoodOptions o
         (ShardKeys.TicksPerDay * options.TickIntervalSeconds) / 60.0,
         enableDevPlaytestControls)));
 
+app.MapGet("/api/shards/{shardId}/season", (string shardId, NeighborhoodStoryEngine story) =>
+    Results.Ok(story.GetSeasonState(shardId)));
+
+app.MapGet("/api/shards/{shardId}/speech", (string shardId, NeighborhoodStoryEngine story) =>
+    Results.Ok(story.GetRecentSpeech(shardId, 20)));
+
 if (enableDevPlaytestControls)
 {
     app.MapPost("/api/dev/shards/{shardId}/residents/{residentId}/run-turn", async (
@@ -589,7 +596,12 @@ app.MapPost("/api/residents/{residentId}/deliberate", async (string residentId, 
     }
 }).RequireAuthorization();
 
-app.MapPost("/api/residents/{residentId}/directives", async (string residentId, DirectiveSubmissionBody body, ClaimsPrincipal user, IGrainFactory grains) =>
+app.MapPost("/api/residents/{residentId}/directives", async (
+    string residentId,
+    DirectiveSubmissionBody body,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    NeighborhoodStoryEngine story) =>
 {
     var sw = Stopwatch.StartNew();
     try
@@ -601,12 +613,87 @@ app.MapPost("/api/residents/{residentId}/directives", async (string residentId, 
             return Results.Forbid();
         }
 
-        return Results.Ok(await resident.SubmitHumanDirectiveAsync(body.Text, DirectiveKind.DailySteering));
+        var res = await resident.SubmitHumanDirectiveAsync(body.Text, DirectiveKind.DailySteering);
+        if (res.Succeeded)
+        {
+            // Non-blocking Gemma 4 reaction -> live speech bubble over plot (NFR-01 safe)
+            story.QueueSteeringReaction(snap, body.Text);
+        }
+
+        return Results.Ok(res);
     }
     finally
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.submit_directive"));
     }
+}).RequireAuthorization();
+
+app.MapGet("/api/residents/{residentId}/gazette", async (
+    string residentId,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    NeighborhoodStoryEngine story,
+    CancellationToken ct) =>
+{
+    var sw = Stopwatch.StartNew();
+    try
+    {
+        var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
+        return Results.Ok(await story.GetOrScheduleMorningGazetteAsync(snap.ShardId, snap, ct));
+    }
+    finally
+    {
+        District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.morning_gazette"));
+    }
+}).RequireAuthorization();
+
+app.MapGet("/api/residents/{residentId}/sparks", async (
+    string residentId,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    NeighborhoodStoryEngine story) =>
+{
+    var sw = Stopwatch.StartNew();
+    try
+    {
+        var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
+        return Results.Ok(await story.GetNeighborSparksAsync(snap.ShardId, snap));
+    }
+    finally
+    {
+        District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.neighbor_sparks"));
+    }
+}).RequireAuthorization();
+
+app.MapPost("/api/residents/{residentId}/dilemmas/ensure", async (
+    string residentId,
+    bool? force,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    NeighborhoodStoryEngine story) =>
+{
+    var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+    var snap = await resident.GetSnapshotAsync();
+    if (!IsOwner(user, snap))
+    {
+        return Results.Forbid();
+    }
+
+    var card = await story.EnsureFreshDilemmaAsync(snap.ShardId, snap, force == true);
+    var all = await resident.GetPendingEscalationsAsync();
+    return Results.Ok(new { created = card is not null, pending = all });
 }).RequireAuthorization();
 
 app.MapGet("/api/residents/{residentId}/escalations", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
@@ -636,6 +723,7 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
     ClaimsPrincipal user,
     IGrainFactory grains,
     LiveNeighborhoodCoordinator coordinator,
+    NeighborhoodStoryEngine story,
     CancellationToken ct) =>
 {
     var sw = Stopwatch.StartNew();
@@ -651,9 +739,15 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
         var pending = await resident.GetPendingEscalationsAsync();
         var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
         var res = await resident.ResolveEscalationAsync(escalationId, body.Decision, body.ResolutionJson);
-        if (res.Succeeded && body.Decision == EscalationStatus.Approved && matching is not null)
+        if (res.Succeeded && matching is not null)
         {
-            await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching, ct);
+            if (body.Decision == EscalationStatus.Approved)
+            {
+                await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching, ct);
+            }
+
+            var outcomeMsg = await story.ApplyDilemmaConsequenceAsync(matching.ShardId, snap, matching, body.Decision, ct);
+            return Results.Ok(new CommandResult(true, null, outcomeMsg));
         }
 
         return Results.Ok(res);

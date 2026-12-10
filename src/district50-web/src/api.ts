@@ -2,8 +2,10 @@ import { HubConnection, HubConnectionBuilder, HubConnectionState, LogLevel } fro
 import { MessagePackHubProtocol } from '@microsoft/signalr-protocol-msgpack';
 import {
   AestheticTag,
+  AgentSpeechEvent,
   AgentTurnOutcome,
   AuthSessionResponse,
+  CivicSeasonState,
   CommandResult,
   CraftSpecialty,
   DemoResidentInfo,
@@ -11,12 +13,15 @@ import {
   HumanEscalation,
   LandmarkChatMessage,
   MapSnapshot,
+  MorningGazette,
+  NeighborSpark,
   ResidentDirectoryEntry,
   ResidentSnapshot,
   ServerStackMeta,
   SpecialtyAvailability,
   TempoInfo,
   TimelapseResponse,
+  TradeArcEvent,
   UserNotification,
   WaitlistAdmissionResult,
   normalizeChatMessages,
@@ -59,17 +64,29 @@ export class District50Client {
   private onStackMeta?: (meta: ServerStackMeta) => void;
   private onMapPush?: (map: MapSnapshot) => void;
   private onLandmarkChatPush?: (msg: LandmarkChatMessage) => void;
+  private onAgentSpoke?: (speech: AgentSpeechEvent) => void;
+  private onTradeArc?: (arc: TradeArcEvent) => void;
+  private onGazetteReady?: (gazette: MorningGazette) => void;
+  private onSeasonUpdated?: (season: CivicSeasonState) => void;
 
   constructor(callbacks: {
     onLatencySample: (ms: number, op: string) => void;
     onStackMeta?: (meta: ServerStackMeta) => void;
     onMapPush?: (map: MapSnapshot) => void;
     onLandmarkChatPush?: (msg: LandmarkChatMessage) => void;
+    onAgentSpoke?: (speech: AgentSpeechEvent) => void;
+    onTradeArc?: (arc: TradeArcEvent) => void;
+    onGazetteReady?: (gazette: MorningGazette) => void;
+    onSeasonUpdated?: (season: CivicSeasonState) => void;
   }) {
     this.onLatencySample = callbacks.onLatencySample;
     this.onStackMeta = callbacks.onStackMeta;
     this.onMapPush = callbacks.onMapPush;
     this.onLandmarkChatPush = callbacks.onLandmarkChatPush;
+    this.onAgentSpoke = callbacks.onAgentSpoke;
+    this.onTradeArc = callbacks.onTradeArc;
+    this.onGazetteReady = callbacks.onGazetteReady;
+    this.onSeasonUpdated = callbacks.onSeasonUpdated;
   }
 
   setAccessToken(token: string | null): void {
@@ -127,6 +144,48 @@ export class District50Client {
     const res = await fetch(`/api/shards/${encodeURIComponent(shardId)}/directory`);
     if (!res.ok) return [];
     return (await res.json()) as ResidentDirectoryEntry[];
+  }
+
+  async fetchSeason(shardId: string): Promise<CivicSeasonState | null> {
+    const res = await fetch(`/api/shards/${encodeURIComponent(shardId)}/season`);
+    if (!res.ok) return null;
+    return (await res.json()) as CivicSeasonState;
+  }
+
+  async fetchRecentSpeech(shardId: string): Promise<AgentSpeechEvent[]> {
+    const res = await fetch(`/api/shards/${encodeURIComponent(shardId)}/speech`);
+    if (!res.ok) return [];
+    return (await res.json()) as AgentSpeechEvent[];
+  }
+
+  async fetchMorningGazette(residentId: string): Promise<MorningGazette | null> {
+    return this.measure('http.gazette', async () => {
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/gazette`, {
+        headers: this.authHeaders(),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as MorningGazette;
+    });
+  }
+
+  async fetchNeighborSparks(residentId: string): Promise<NeighborSpark[]> {
+    return this.measure('http.sparks', async () => {
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/sparks`, {
+        headers: this.authHeaders(),
+      });
+      if (!res.ok) return [];
+      return (await res.json()) as NeighborSpark[];
+    });
+  }
+
+  async ensureFreshDilemma(residentId: string, force = false): Promise<HumanEscalation[]> {
+    const res = await fetch(
+      `/api/residents/${encodeURIComponent(residentId)}/dilemmas/ensure${force ? '?force=true' : ''}`,
+      { method: 'POST', headers: this.authHeaders() },
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as { pending?: unknown[] };
+    return normalizeEscalations(data.pending ?? []);
   }
 
   async triggerDeliberation(residentId: string): Promise<{ succeeded: boolean; enqueuedMs?: number; planner?: string; message?: string }> {
@@ -265,6 +324,86 @@ export class District50Client {
         }
       },
     );
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.hub.on('AgentSpoke', (raw: any) => {
+      if (!this.onAgentSpoke || !raw) return;
+      this.onAgentSpoke({
+        eventId: String(raw.eventId ?? raw.EventId ?? crypto.randomUUID()),
+        shardId: String(raw.shardId ?? raw.ShardId ?? 'district-01'),
+        residentId: String(raw.residentId ?? raw.ResidentId ?? ''),
+        displayName: String(raw.displayName ?? raw.DisplayName ?? 'Neighbor'),
+        plotId: raw.plotId ?? raw.PlotId ?? null,
+        thought: String(raw.thought ?? raw.Thought ?? ''),
+        mood: String(raw.mood ?? raw.Mood ?? 'FRIENDLY'),
+        actionType: String(raw.actionType ?? raw.ActionType ?? 'IDLE'),
+        targetPlotId: raw.targetPlotId ?? raw.TargetPlotId ?? null,
+        createdAt: String(raw.createdAt ?? raw.CreatedAt ?? new Date().toISOString()),
+      });
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.hub.on('TradeArcTriggered', (raw: any) => {
+      if (!this.onTradeArc || !raw) return;
+      this.onTradeArc({
+        fromPlotId: Number(raw.fromPlotId ?? raw.FromPlotId ?? 1),
+        toPlotId: Number(raw.toPlotId ?? raw.ToPlotId ?? 2),
+        fromName: String(raw.fromName ?? raw.FromName ?? 'Neighbor'),
+        toName: String(raw.toName ?? raw.ToName ?? 'Neighbor'),
+        offerLabel: String(raw.offerLabel ?? raw.OfferLabel ?? ''),
+        requestLabel: String(raw.requestLabel ?? raw.RequestLabel ?? ''),
+      });
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.hub.on('GazetteReady', (raw: any) => {
+      if (!this.onGazetteReady || !raw) return;
+      const seasonRaw = raw.season ?? raw.Season ?? {};
+      this.onGazetteReady({
+        shardId: String(raw.shardId ?? raw.ShardId ?? 'district-01'),
+        residentId: String(raw.residentId ?? raw.ResidentId ?? ''),
+        dayNumber: Number(raw.dayNumber ?? raw.DayNumber ?? 1),
+        headline: String(raw.headline ?? raw.Headline ?? ''),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        highlights: (raw.highlights ?? raw.Highlights ?? []).map((h: any) => ({
+          text: String(h.text ?? h.Text ?? ''),
+          focusPlotId: h.focusPlotId ?? h.FocusPlotId ?? null,
+          focusLandmarkZoneId: h.focusLandmarkZoneId ?? h.FocusLandmarkZoneId ?? null,
+        })),
+        suggestedHumanFocus: String(raw.suggestedHumanFocus ?? raw.SuggestedHumanFocus ?? ''),
+        poweredByGemma4: Boolean(raw.poweredByGemma4 ?? raw.PoweredByGemma4 ?? false),
+        season: {
+          shardId: String(seasonRaw.shardId ?? seasonRaw.ShardId ?? 'district-01'),
+          seasonNumber: Number(seasonRaw.seasonNumber ?? seasonRaw.SeasonNumber ?? 1),
+          title: String(seasonRaw.title ?? seasonRaw.Title ?? 'Autumn Lantern Festival'),
+          theme: String(seasonRaw.theme ?? seasonRaw.Theme ?? 'LANTERN_FESTIVAL'),
+          description: String(seasonRaw.description ?? seasonRaw.Description ?? ''),
+          progressPoints: Number(seasonRaw.progressPoints ?? seasonRaw.ProgressPoints ?? 0),
+          goalPoints: Number(seasonRaw.goalPoints ?? seasonRaw.GoalPoints ?? 100),
+          landmarksUpgraded: Number(seasonRaw.landmarksUpgraded ?? seasonRaw.LandmarksUpgraded ?? 0),
+          landmarkLevels: seasonRaw.landmarkLevels ?? seasonRaw.LandmarkLevels ?? {},
+          activeVisualEffect: String(seasonRaw.activeVisualEffect ?? seasonRaw.ActiveVisualEffect ?? 'LANTERNS_WARM'),
+        },
+        generatedAt: String(raw.generatedAt ?? raw.GeneratedAt ?? new Date().toISOString()),
+      });
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.hub.on('SeasonUpdated', (raw: any) => {
+      if (!this.onSeasonUpdated || !raw) return;
+      this.onSeasonUpdated({
+        shardId: String(raw.shardId ?? raw.ShardId ?? 'district-01'),
+        seasonNumber: Number(raw.seasonNumber ?? raw.SeasonNumber ?? 1),
+        title: String(raw.title ?? raw.Title ?? 'Autumn Lantern Festival'),
+        theme: String(raw.theme ?? raw.Theme ?? 'LANTERN_FESTIVAL'),
+        description: String(raw.description ?? raw.Description ?? ''),
+        progressPoints: Number(raw.progressPoints ?? raw.ProgressPoints ?? 0),
+        goalPoints: Number(raw.goalPoints ?? raw.GoalPoints ?? 100),
+        landmarksUpgraded: Number(raw.landmarksUpgraded ?? raw.LandmarksUpgraded ?? 0),
+        landmarkLevels: raw.landmarkLevels ?? raw.LandmarkLevels ?? {},
+        activeVisualEffect: String(raw.activeVisualEffect ?? raw.ActiveVisualEffect ?? 'LANTERNS_WARM'),
+      });
+    });
 
     await this.hub.start();
     await this.hub.invoke('JoinShardAsync', shardId);

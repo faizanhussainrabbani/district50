@@ -22,7 +22,8 @@ namespace District50.Silo.Hubs;
 public sealed class NeighborhoodHub(
     IGrainFactory grainFactory,
     ChatModerationService moderation,
-    LiveNeighborhoodCoordinator? coordinator = null) : Hub
+    LiveNeighborhoodCoordinator? coordinator = null,
+    NeighborhoodStoryEngine? storyEngine = null) : Hub
 {
     public Task JoinShardAsync(string shardId) =>
         Groups.AddToGroupAsync(Context.ConnectionId, $"shard:{shardId}");
@@ -105,7 +106,14 @@ public sealed class NeighborhoodHub(
                 return CommandResult.Fail("FORBIDDEN", "Authenticated user does not own this resident.");
             }
 
-            return await grain.SubmitHumanDirectiveAsync(rawDirectiveText, DirectiveKind.DailySteering);
+            var result = await grain.SubmitHumanDirectiveAsync(rawDirectiveText, DirectiveKind.DailySteering);
+            if (result.Succeeded)
+            {
+                // Fire-and-forget async Gemma 4 steering reaction (strictly non-blocking NFR-01!)
+                storyEngine?.QueueSteeringReaction(snapshot, rawDirectiveText);
+            }
+
+            return result;
         }
         finally
         {
@@ -129,12 +137,18 @@ public sealed class NeighborhoodHub(
             var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
             var result = await grain.ResolveEscalationAsync(escalationId, decision, resolutionJson);
 
-            if (result.Succeeded
-                && decision == EscalationStatus.Approved
-                && matching is not null
-                && coordinator is not null)
+            if (result.Succeeded && matching is not null)
             {
-                await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching);
+                if (decision == EscalationStatus.Approved && coordinator is not null)
+                {
+                    await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching);
+                }
+
+                if (storyEngine is not null)
+                {
+                    var outcomeMsg = await storyEngine.ApplyDilemmaConsequenceAsync(matching.ShardId, snapshot, matching, decision);
+                    return new CommandResult(true, null, outcomeMsg);
+                }
             }
 
             return result;

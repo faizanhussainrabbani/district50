@@ -39,14 +39,20 @@
           <button id="btn-toggle-covenants" class="btn btn-ghost active" title="Toggle Neighborhood Zoning Districts">
             Zoning
           </button>
+          <button id="btn-open-gazette" class="btn btn-ghost hidden" title="Open Morning Gazette Dispatch">
+            ☀ Gazette
+          </button>
           <div class="mode-switch" role="group" aria-label="View Mode">
             <button id="btn-mode-spectator" class="mode-btn active">Explore</button>
             <button id="btn-mode-resident" class="mode-btn">My Home</button>
           </div>
           <button id="btn-claim-seat" class="btn btn-primary">Claim Founding Seat</button>
-          <button id="btn-resident-pill" class="btn btn-resident-chip hidden" title="Locate your plot or switch resident">
+          <button id="btn-resident-pill" class="btn btn-resident-chip hidden" title="Locate your home plot">
             <span class="res-dot"></span>
             <span id="resident-pill-label">Ada #01</span>
+          </button>
+          <button id="btn-sound-toggle" class="btn btn-icon" aria-label="Toggle Sound" title="Cozy Soundscape (Muted)">
+            <span id="sound-icon" aria-hidden="true">🔇</span>
           </button>
           <button id="btn-notifications" class="btn btn-icon" aria-label="Notifications" title="Notifications">
             <span class="bell-icon" aria-hidden="true">🔔</span>
@@ -181,25 +187,34 @@
           </nav>
 
           <div class="panel-body scroll-fade">
-            <!-- TAB 1: AGENT (Decision Cards, Steering, Humanized Activity Feed) -->
+            <!-- TAB 1: AGENT (Civic Season, Dilemmas with Trade-Offs, Steering + Live Gemma 4 Voice, Activity Feed) -->
             <div id="tab-pane-agent" class="tab-pane">
-              <!-- Compact / Expandable Human Decision Cards -->
+              <!-- Active Civic Season Progress Strip -->
+              <section id="season-strip" class="season-strip">
+                <div class="season-head">
+                  <span class="season-title" id="season-title">🏮 Season 1 · Autumn Lantern Festival</span>
+                  <span class="season-pts" id="season-pts">32 / 100</span>
+                </div>
+                <div class="season-bar"><div id="season-bar-fill" class="season-bar-fill" style="width: 32%"></div></div>
+              </section>
+
+              <!-- Compact / Expandable Civic Dilemma Cards -->
               <section id="decision-cards-section" class="section-block">
                 <div id="decision-cards-collapsed" class="cards-empty-pill">
                   <span class="empty-check" aria-hidden="true">✓</span>
-                  <span>Decision Cards</span>
-                  <span class="muted">All caught up</span>
+                  <span>Civic Dilemmas</span>
+                  <button type="button" id="btn-draw-dilemma" class="link-btn" style="margin-left:auto">Draw next →</button>
                 </div>
                 <div id="decision-cards-expanded" class="hidden">
                   <div class="section-label">
-                    <span>Decision Cards</span>
+                    <span>Civic Dilemmas</span>
                     <span id="res-card-count" class="count-pill-urgent">0 pending</span>
                   </div>
                   <div id="decision-cards-list" class="cards-stack"></div>
                 </div>
               </section>
 
-              <!-- Daily Steering Directive (<= 3 / 24h) -->
+              <!-- Daily Steering Directive (<= 3 / 24h) + Live Gemma 4 Agent Voice -->
               <section class="section-block">
                 <div class="section-label">
                   <span>Daily Steering</span>
@@ -215,6 +230,7 @@
                   />
                   <button type="submit" class="btn btn-secondary btn-sm">Steer</button>
                 </form>
+                <div id="agent-voice-box" class="agent-voice-box hidden"></div>
                 <div id="directive-feedback" class="inline-feedback hidden"></div>
                 <ul id="res-directives-list" class="directive-list"></ul>
               </section>
@@ -257,8 +273,16 @@
               </section>
             </div>
 
-            <!-- TAB 3: SOCIAL (Stage 2 Co-Owned Landmarks + Zoning Covenants) -->
+            <!-- TAB 3: SOCIAL (Neighbor Sparks + Stage 2 Co-Owned Landmarks + Zoning Covenants) -->
             <div id="tab-pane-social" class="tab-pane hidden">
+              <section class="section-block">
+                <div class="section-label">
+                  <span>Neighbor Sparks</span>
+                  <span class="muted">Shared history</span>
+                </div>
+                <div id="res-sparks-list" class="sparks-list"></div>
+              </section>
+
               <section class="section-block">
                 <div class="section-label">
                   <span>Landmark Hangouts</span>
@@ -328,6 +352,7 @@
           <button id="btn-close-chat" class="btn-close" aria-label="Close Chat">×</button>
         </div>
         <div id="chat-coowners" class="chat-coowners"></div>
+        <div id="chat-icebreaker" class="chat-icebreaker hidden"></div>
         <div id="chat-messages" class="chat-messages"></div>
         <form id="chat-form" class="chat-form">
           <input id="chat-input" type="text" maxlength="1000" placeholder="Message your human co-owners..." autocomplete="off" />
@@ -465,6 +490,32 @@
               <button type="submit" id="btn-ob-submit" class="btn btn-primary hidden">Release Agent into District 50</button>
             </div>
           </form>
+        </div>
+      </div>
+
+      <!-- Morning Gazette Check-In Broadsheet Modal (Gemma 4 Overnight Recap) -->
+      <div id="gazette-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gazette-headline">
+        <div class="modal-card gazette-card">
+          <div class="gazette-masthead">
+            <div>
+              <div class="gazette-kicker" id="gazette-kicker">THE DISTRICT 50 GAZETTE · MORNING EDITION</div>
+              <h2 id="gazette-headline">Loading your neighborhood dispatch…</h2>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="gazette-ai-pill" class="gazette-ai-pill">Curated Live</span>
+              <button id="btn-close-gazette" class="btn-close" aria-label="Close Gazette">×</button>
+            </div>
+          </div>
+          <div class="modal-body">
+            <div id="gazette-highlights" class="gazette-highlights"></div>
+            <div id="gazette-focus" class="gazette-focus-box"></div>
+            <div id="gazette-season-card" class="gazette-season-card"></div>
+            <div class="modal-footer">
+              <button type="button" id="btn-gazette-dismiss" class="btn btn-ghost">Explore Map</button>
+              <div class="spacer"></div>
+              <button type="button" id="btn-gazette-dilemmas" class="btn btn-primary">Review Civic Dilemmas →</button>
+            </div>
+          </div>
         </div>
       </div>
 

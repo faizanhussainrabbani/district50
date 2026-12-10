@@ -285,8 +285,11 @@ export class IsometricMapRenderer {
   private covenantLayer = new Container();
   private structuresLayer = new Container();
   private agentsLayer = new Container();
+  private festivalLayer = new Container();
   private selectionLayer = new Container();
   private labelLayer = new Container();
+  private tradeArcLayer = new Container();
+  private speechLayer = new Container();
   private fxLayer = new Container();
 
   private hostEl: HTMLElement;
@@ -297,6 +300,8 @@ export class IsometricMapRenderer {
   private selectedLandmarkId: string | null = null;
   private homePlotId: number | null = null;
   private isEveningLight = false;
+  private seasonTheme = 'LANTERN_FESTIVAL';
+  private seasonProgress = 0.32;
 
   private highlightTarget: { x: number; y: number; w: number; h: number; label: string } | null = null;
   private highlightAlpha = 0;
@@ -307,6 +312,22 @@ export class IsometricMapRenderer {
   // Animated neighborhood walking agents
   private walkingAgents: WalkingAgent[] = [];
   private agentsGraphics = new Graphics();
+  private festivalGraphics = new Graphics();
+  private tradeArcGraphics = new Graphics();
+  private lanterns: Array<{ gx: number; gy: number; gz: number; speed: number; sway: number; phase: number }> = [];
+  private activeArcs: Array<{
+    p0: { x: number; y: number };
+    p1: { x: number; y: number };
+    ctrl: { x: number; y: number };
+    t: number;
+    color: number;
+  }> = [];
+  private activeBubbles: Array<{
+    holder: Container;
+    age: number;
+    duration: number;
+    baseY: number;
+  }> = [];
 
   // Top-level label cache for zoom/collision updates
   private labelSpecs: FloatingLabelSpec[] = [];
@@ -346,16 +367,21 @@ export class IsometricMapRenderer {
     this.hostEl.appendChild(this.app.canvas);
     this.world.sortableChildren = false;
     this.agentsLayer.addChild(this.agentsGraphics);
+    this.festivalLayer.addChild(this.festivalGraphics);
+    this.tradeArcLayer.addChild(this.tradeArcGraphics);
 
-    // Strictly ordered Z-stack: labels & selection rings ALWAYS sit above every roof
+    // Strictly ordered Z-stack: speech bubbles, trade arcs, labels & selection rings sit above every roof
     this.world.addChild(
       this.terrainLayer,
       this.roadsLayer,
       this.covenantLayer,
       this.structuresLayer,
       this.agentsLayer,
+      this.festivalLayer,
       this.selectionLayer,
       this.labelLayer,
+      this.tradeArcLayer,
+      this.speechLayer,
       this.fxLayer,
     );
     this.app.stage.addChild(this.world);
@@ -395,6 +421,21 @@ export class IsometricMapRenderer {
         this.stepWalkingAgents(dt);
       }
 
+      // Animate floating seasonal lanterns / spring blossoms
+      if (this.lanterns.length > 0) {
+        this.stepFestivalAtmosphere(dt);
+      }
+
+      // Animate barter trade arcs soaring between plots
+      if (this.activeArcs.length > 0) {
+        this.stepTradeArcs(dt);
+      }
+
+      // Animate comic speech bubbles (pop-in, float, smooth fade)
+      if (this.activeBubbles.length > 0) {
+        this.stepSpeechBubbles(dt);
+      }
+
       // Animate pulsing selection ring / home marker
       if (this.snapshot && (this.selectedPlotId !== null || this.selectedLandmarkId !== null || this.homePlotId !== null)) {
         this.renderSelectionOverlay();
@@ -424,6 +465,109 @@ export class IsometricMapRenderer {
       this.renderSelectionOverlay();
       this.rebuildLabels();
     }
+  }
+
+  setSeasonVisual(theme: string, progressRatio: number): void {
+    this.seasonTheme = theme;
+    this.seasonProgress = Math.max(0.15, Math.min(1, progressRatio));
+    if (this.snapshot) {
+      this.seedFestivalLanterns(this.snapshot);
+    }
+  }
+
+  triggerTradeArc(fromPlotId: number, toPlotId: number): void {
+    if (!this.snapshot) return;
+    const a = this.snapshot.plots.find((p) => p.plotId === fromPlotId);
+    const b = this.snapshot.plots.find((p) => p.plotId === toPlotId);
+    if (!a || !b) return;
+    const p0 = isoProject(a.x + a.width / 2, a.y + a.height / 2, 28);
+    const p1 = isoProject(b.x + b.width / 2, b.y + b.height / 2, 28);
+    const midX = (p0.x + p1.x) / 2;
+    const midY = Math.min(p0.y, p1.y) - 68;
+    // Outbound golden resource orb + return emerald orb
+    this.activeArcs.push({ p0, p1, ctrl: { x: midX, y: midY }, t: 0, color: 0xf59e0b });
+    this.activeArcs.push({ p0: p1, p1: p0, ctrl: { x: midX, y: midY - 14 }, t: -0.18, color: 0x2d8c5a });
+  }
+
+  showSpeechBubble(plotId: number | null, speakerName: string, thought: string, mood = 'FRIENDLY'): void {
+    if (!this.snapshot) return;
+    const targetPlot =
+      (plotId !== null ? this.snapshot.plots.find((p) => p.plotId === plotId) : null) ??
+      this.snapshot.plots.find((p) => p.plotId === this.homePlotId) ??
+      this.snapshot.plots.find((p) => p.ownerResidentId);
+    if (!targetPlot) return;
+
+    // Keep at most 2 concurrent bubbles so the map stays crisp and uncluttered
+    while (this.activeBubbles.length >= 2) {
+      const oldest = this.activeBubbles.shift();
+      if (oldest) this.speechLayer.removeChild(oldest.holder);
+    }
+
+    const pt = isoProject(
+      targetPlot.x + targetPlot.width / 2,
+      targetPlot.y + targetPlot.height / 2,
+      (targetPlot.tier > 0 ? 22 + targetPlot.tier * 11 : 20) + 38,
+    );
+
+    const accentColor =
+      mood === 'RIVALRY' ? 0x8b4cb8 : mood === 'CELEBRATE' || mood === 'FRIENDLY' ? 0x2d6241 : 0xc85a30;
+
+    const cleanThought = thought.length > 92 ? `${thought.slice(0, 89)}…` : thought;
+    const scale = this.world.scale.x || 1;
+    const invScale = Math.max(0.78, Math.min(1.38, 1 / Math.sqrt(scale)));
+
+    const holder = new Container();
+    holder.x = pt.x;
+    holder.y = pt.y;
+    holder.scale.set(invScale * 0.85);
+
+    const speakerTxt = new Text({
+      text: speakerName.toUpperCase(),
+      style: new TextStyle({
+        fontFamily: 'Space Grotesk, sans-serif',
+        fontSize: 9.5,
+        fontWeight: '700',
+        fill: accentColor,
+        letterSpacing: 0.6,
+      }),
+    });
+
+    const bodyTxt = new Text({
+      text: cleanThought,
+      style: new TextStyle({
+        fontFamily: 'DM Sans, sans-serif',
+        fontSize: 11.5,
+        fontWeight: '600',
+        fill: 0x1a211c,
+        wordWrap: true,
+        wordWrapWidth: 196,
+        lineHeight: 15,
+      }),
+    });
+
+    const boxW = Math.max(120, Math.min(216, Math.max(speakerTxt.width, bodyTxt.width) + 22));
+    const boxH = speakerTxt.height + bodyTxt.height + 16;
+
+    const bg = new Graphics();
+    // Soft bubble shadow
+    bg.roundRect(-boxW / 2 + 2, -boxH + 3, boxW, boxH, 10).fill({ color: 0x1a211c, alpha: 0.16 });
+    // Main cream comic bubble
+    bg.roundRect(-boxW / 2, -boxH, boxW, boxH, 10).fill({ color: 0xfffdf8, alpha: 0.98 });
+    bg.roundRect(-boxW / 2, -boxH, boxW, boxH, 10).stroke({ color: accentColor, width: 1.7 });
+    // Left mood accent stripe
+    bg.roundRect(-boxW / 2 + 2, -boxH + 4, 3.5, boxH - 8, 2).fill({ color: accentColor });
+    // Pointer tail pointing down toward the house roof
+    bg.poly([-6, -1, 6, -1, 0, 8]).fill({ color: 0xfffdf8 });
+    bg.moveTo(-6, 0).lineTo(0, 8).lineTo(6, 0).stroke({ color: accentColor, width: 1.5 });
+
+    speakerTxt.x = -boxW / 2 + 12;
+    speakerTxt.y = -boxH + 6;
+    bodyTxt.x = -boxW / 2 + 12;
+    bodyTxt.y = -boxH + 6 + speakerTxt.height + 2;
+
+    holder.addChild(bg, speakerTxt, bodyTxt);
+    this.speechLayer.addChild(holder);
+    this.activeBubbles.push({ holder, age: 0, duration: 480, baseY: pt.y });
   }
 
   setShowCovenants(visible: boolean): void {
@@ -477,6 +621,9 @@ export class IsometricMapRenderer {
 
     if (this.walkingAgents.length === 0) {
       this.seedWalkingAgents(snapshot);
+    }
+    if (this.lanterns.length === 0) {
+      this.seedFestivalLanterns(snapshot);
     }
   }
 
@@ -1280,6 +1427,111 @@ export class IsometricMapRenderer {
 
       holder.addChild(pill, txt);
       this.labelLayer.addChild(holder);
+    }
+  }
+
+  // ── Festival Lanterns, Animated Trade Arcs & Floating Speech Bubbles ─────
+
+  private seedFestivalLanterns(snapshot: MapSnapshot): void {
+    const done = snapshot.landmarks.filter((l) => l.status === 'COMPLETED');
+    const count = Math.max(8, Math.min(28, Math.round(10 + this.seasonProgress * 18)));
+    const items: Array<{ gx: number; gy: number; gz: number; speed: number; sway: number; phase: number }> = [];
+    for (let i = 0; i < count; i++) {
+      const anchor = done.length > 0 ? done[i % done.length] : { x: 20 + (i * 11) % 60, y: 20 + (i * 17) % 60 };
+      items.push({
+        gx: anchor.x + 2 + ((i * 3.7) % 7),
+        gy: anchor.y + 2 + ((i * 5.3) % 7),
+        gz: 12 + ((i * 19) % 44),
+        speed: 0.14 + (i % 4) * 0.04,
+        sway: 1.8 + (i % 3) * 0.9,
+        phase: i * 1.4,
+      });
+    }
+    this.lanterns = items;
+  }
+
+  private stepFestivalAtmosphere(dt: number): void {
+    const g = this.festivalGraphics;
+    g.clear();
+    const isBlossom = this.seasonTheme === 'BLOSSOM_CANOPY';
+    const outerColor = isBlossom ? 0xf9a8d4 : 0xffb347;
+    const coreColor = isBlossom ? 0xfff0f6 : 0xfff1b8;
+
+    for (const l of this.lanterns) {
+      l.gz += l.speed * dt;
+      if (l.gz > 66) l.gz = 10;
+      const alpha = l.gz < 16 ? (l.gz - 10) / 6 : l.gz > 56 ? (66 - l.gz) / 10 : 0.85;
+      const pt = isoProject(l.gx, l.gy, l.gz);
+      const sx = pt.x + Math.sin(this.animPhase * 1.6 + l.phase) * l.sway;
+      const sy = pt.y;
+      g.circle(sx, sy, 4.4).fill({ color: outerColor, alpha: 0.24 * alpha });
+      g.circle(sx, sy, 2.0).fill({ color: coreColor, alpha: 0.92 * alpha });
+    }
+  }
+
+  private stepTradeArcs(dt: number): void {
+    const g = this.tradeArcGraphics;
+    g.clear();
+
+    for (let i = this.activeArcs.length - 1; i >= 0; i--) {
+      const arc = this.activeArcs[i];
+      arc.t += 0.022 * dt;
+      if (arc.t >= 1.25) {
+        this.activeArcs.splice(i, 1);
+        continue;
+      }
+      if (arc.t < 0) continue;
+
+      // Soft trajectory arc trail
+      const trailAlpha = Math.max(0, 1 - Math.max(0, arc.t - 0.8) * 2.4) * 0.45;
+      g.moveTo(arc.p0.x, arc.p0.y);
+      for (let s = 1; s <= 14; s++) {
+        const u = s / 14;
+        const x = (1 - u) * (1 - u) * arc.p0.x + 2 * (1 - u) * u * arc.ctrl.x + u * u * arc.p1.x;
+        const y = (1 - u) * (1 - u) * arc.p0.y + 2 * (1 - u) * u * arc.ctrl.y + u * u * arc.p1.y;
+        g.lineTo(x, y);
+      }
+      g.stroke({ color: arc.color, width: 1.8, alpha: trailAlpha });
+
+      // Animated flying parcel orb
+      if (arc.t <= 1) {
+        const u = arc.t;
+        const px = (1 - u) * (1 - u) * arc.p0.x + 2 * (1 - u) * u * arc.ctrl.x + u * u * arc.p1.x;
+        const py = (1 - u) * (1 - u) * arc.p0.y + 2 * (1 - u) * u * arc.ctrl.y + u * u * arc.p1.y;
+        g.circle(px, py, 7.5).fill({ color: arc.color, alpha: 0.28 });
+        g.circle(px, py, 3.8).fill({ color: arc.color, alpha: 0.98 });
+        g.circle(px, py, 1.8).fill({ color: 0xffffff, alpha: 0.95 });
+      } else {
+        // Gentle landing ripple ring
+        const burst = (arc.t - 1) / 0.25;
+        g.circle(arc.p1.x, arc.p1.y, 4 + burst * 16).stroke({
+          color: arc.color,
+          width: 2.0,
+          alpha: Math.max(0, 1 - burst),
+        });
+      }
+    }
+  }
+
+  private stepSpeechBubbles(dt: number): void {
+    const scale = this.world.scale.x || 1;
+    const baseInv = Math.max(0.78, Math.min(1.38, 1 / Math.sqrt(scale)));
+
+    for (let i = this.activeBubbles.length - 1; i >= 0; i--) {
+      const b = this.activeBubbles[i];
+      b.age += dt;
+      if (b.age >= b.duration) {
+        this.speechLayer.removeChild(b.holder);
+        this.activeBubbles.splice(i, 1);
+        continue;
+      }
+
+      // Snappy pop-in over first 14 frames, gentle float, soft fade-out over final 40 frames
+      const pop = b.age < 14 ? 0.72 + 0.28 * Math.min(1, b.age / 14) : 1;
+      const fadeOut = b.age > b.duration - 40 ? Math.max(0, (b.duration - b.age) / 40) : 1;
+      b.holder.scale.set(baseInv * pop);
+      b.holder.y = b.baseY - Math.sin(b.age * 0.05) * 2.5 - (1 - fadeOut) * 8;
+      b.holder.alpha = Math.min(1, b.age / 10) * fadeOut;
     }
   }
 

@@ -41,7 +41,8 @@ public sealed partial class LiveNeighborhoodCoordinator(
     IHubContext<NeighborhoodHub> hubContext,
     IOutputCacheStore cacheStore,
     NeighborhoodOptions neighborhoodOptions,
-    ILogger<LiveNeighborhoodCoordinator> logger) : BackgroundService
+    ILogger<LiveNeighborhoodCoordinator> logger,
+    NeighborhoodStoryEngine? storyEngine = null) : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private long _lastObservedTick;
@@ -533,10 +534,40 @@ public sealed partial class LiveNeighborhoodCoordinator(
                     [offerResource] = -qty,
                     [requestResource] = qty
                 };
+                var summaryText = $"{ShortName(resident.DisplayName)} traded {qty} {FormatResourceName(offerResource)} to {ShortName(partnerSnap.DisplayName)} for {qty} {FormatResourceName(requestResource)}.";
+
+                if (storyEngine is not null && resident.OwnedPlotId.HasValue)
+                {
+                    await storyEngine.BroadcastTradeArcAsync(
+                        shardId,
+                        new TradeArcEventDto(
+                            resident.OwnedPlotId.Value,
+                            plot.PlotId,
+                            ShortName(resident.DisplayName),
+                            ShortName(partnerSnap.DisplayName),
+                            $"{qty} {FormatResourceName(offerResource)}",
+                            $"{qty} {FormatResourceName(requestResource)}"),
+                        ct);
+
+                    await storyEngine.BroadcastSpeechAsync(
+                        new AgentSpeechEventDto(
+                            Guid.NewGuid(),
+                            shardId,
+                            resident.ResidentId,
+                            ShortName(resident.DisplayName),
+                            resident.OwnedPlotId.Value,
+                            $"Traded {qty} {FormatResourceName(offerResource)} with {ShortName(partnerSnap.DisplayName)} for {qty} {FormatResourceName(requestResource)}!",
+                            "FRIENDLY",
+                            "BARTER_TRADE",
+                            plot.PlotId,
+                            DateTimeOffset.UtcNow),
+                        ct);
+                }
+
                 return new AgentTurnOutcomeDto(
                     true,
                     "BARTER_TRADE",
-                    $"{ShortName(resident.DisplayName)} traded {qty} {FormatResourceName(offerResource)} to {ShortName(partnerSnap.DisplayName)} for {qty} {FormatResourceName(requestResource)}.",
+                    summaryText,
                     updatedRes.CivicEnergy,
                     map.CurrentTick,
                     deltas);

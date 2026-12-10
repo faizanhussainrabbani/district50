@@ -1,13 +1,18 @@
 import './styles.css';
 import { District50Client } from './api';
 import { IsometricMapRenderer, SelectionEvent, formatLandmarkTitle } from './iso/IsometricMapRenderer';
+import { sound } from './sound';
 import {
   AestheticTag,
+  AgentSpeechEvent,
+  CivicSeasonState,
   CraftSpecialty,
   HumanEscalation,
   LandmarkChatMessage,
   LandmarkSnapshot,
   MapSnapshot,
+  MorningGazette,
+  NeighborSpark,
   PlotSnapshot,
   ResidentDirectoryEntry,
   ResidentSnapshot,
@@ -66,6 +71,11 @@ interface AppState {
   tempo: TempoInfo | null;
   timelapse: TimelapseResponse | null;
   resident: ResidentSnapshot | null;
+  season: CivicSeasonState | null;
+  gazette: MorningGazette | null;
+  sparks: NeighborSpark[];
+  lastAgentVoice: { speaker: string; thought: string; thinking?: boolean } | null;
+  recentSpeech: AgentSpeechEvent[];
   recentDeltas: Partial<Record<ResourceType, number>>;
   localActivity: ActivityItem[];
   escalations: HumanEscalation[];
@@ -98,6 +108,11 @@ const state: AppState = {
   tempo: null,
   timelapse: null,
   resident: null,
+  season: null,
+  gazette: null,
+  sparks: [],
+  lastAgentVoice: null,
+  recentSpeech: [],
   recentDeltas: {},
   localActivity: [],
   escalations: [],
@@ -327,7 +342,50 @@ const client = new District50Client({
     if (state.activeChatZoneId === msg.landmarkZoneId) {
       state.chatMessages.push(msg);
       renderChatMessages();
+      sound.playPop();
     }
+  },
+  onAgentSpoke: (speech) => {
+    state.recentSpeech = [speech, ...state.recentSpeech].slice(0, 20);
+    renderer.showSpeechBubble(speech.plotId, speech.displayName, speech.thought, speech.mood);
+    sound.playPop();
+
+    // Update live Agent Voice box when our own resident speaks!
+    if (state.resident && speech.residentId === state.resident.residentId) {
+      state.lastAgentVoice = { speaker: speech.displayName, thought: speech.thought, thinking: false };
+      renderAgentVoiceBox();
+    }
+
+    state.localActivity.unshift({
+      id: `speech-${speech.eventId}`,
+      icon: speech.mood === 'RIVALRY' ? '⚡' : speech.mood === 'CELEBRATE' ? '🎉' : '💬',
+      text: `${speech.displayName}: "${speech.thought}"`,
+      sub: state.map ? formatTickClock(state.map.currentTick) : 'Just now',
+      fresh: true,
+    });
+    state.localActivity = state.localActivity.slice(0, 8);
+    renderActivityFeeds();
+  },
+  onTradeArc: (arc) => {
+    renderer.triggerTradeArc(arc.fromPlotId, arc.toPlotId);
+    sound.playChime();
+  },
+  onGazetteReady: (gazette) => {
+    if (state.resident && gazette.residentId === state.resident.residentId) {
+      state.gazette = gazette;
+      state.season = gazette.season;
+      renderMorningGazette();
+      renderSeasonStrip();
+      if (gazette.poweredByGemma4) {
+        showToast('Morning Gazette updated by Gemma 4!');
+      }
+    }
+  },
+  onSeasonUpdated: (season) => {
+    state.season = season;
+    renderer.setSeasonVisual(season.theme, season.progressPoints / Math.max(1, season.goalPoints));
+    renderSeasonStrip();
+    renderContextDock();
   },
 });
 
@@ -335,6 +393,7 @@ const tooltip = el<HTMLDivElement>('map-tooltip');
 const renderer = new IsometricMapRenderer(el<HTMLDivElement>('canvas-stage'), {
   onSelect: (sel) => {
     state.selected = sel;
+    sound.playTap();
     renderContextDock();
   },
   onHover: (hover) => {
@@ -368,6 +427,7 @@ function renderTopBar(): void {
   // Fix auth-state conflict: show Claim Founding Seat ONLY when NOT signed in as a resident
   const isSignedInResident = state.mode === 'resident' && Boolean(state.resident);
   el('btn-claim-seat').classList.toggle('hidden', isSignedInResident);
+  el('btn-open-gazette').classList.toggle('hidden', !isSignedInResident);
   const resChip = el('btn-resident-pill');
   resChip.classList.toggle('hidden', !isSignedInResident);
   if (state.resident) {
@@ -631,7 +691,10 @@ function renderResidentPanel(): void {
   socialBadge.textContent = String(myLandmarks.length);
   socialBadge.classList.toggle('hidden', myLandmarks.length === 0);
 
-  // ── TAB 1: Decision Cards (Collapsed single-line pill when 0 pending!) ──
+  // ── TAB 1: Civic Season Strip + Trade-Off Dilemma Cards ──
+  renderSeasonStrip();
+  renderAgentVoiceBox();
+
   el('decision-cards-collapsed').classList.toggle('hidden', state.escalations.length > 0);
   el('decision-cards-expanded').classList.toggle('hidden', state.escalations.length === 0);
   el('res-card-count').textContent = `${state.escalations.length} pending`;
@@ -642,13 +705,40 @@ function renderResidentPanel(): void {
       .map((card) => {
         let title = formatEnum(card.cardType);
         let summary = card.summaryJson;
+        let pros: string[] = [];
+        let cons: string[] = [];
+        let approveLabel = 'Approve';
+        let counterLabel = 'Counter';
+        let vetoLabel = 'Veto';
         try {
-          const parsed = JSON.parse(card.summaryJson) as { title?: string; summary?: string };
+          const parsed = JSON.parse(card.summaryJson) as {
+            title?: string;
+            summary?: string;
+            pros?: string[];
+            cons?: string[];
+            approveLabel?: string;
+            counterLabel?: string;
+            vetoLabel?: string;
+          };
           if (parsed.title) title = parsed.title;
           if (parsed.summary) summary = parsed.summary;
+          if (Array.isArray(parsed.pros)) pros = parsed.pros;
+          if (Array.isArray(parsed.cons)) cons = parsed.cons;
+          if (parsed.approveLabel) approveLabel = parsed.approveLabel;
+          if (parsed.counterLabel) counterLabel = parsed.counterLabel;
+          if (parsed.vetoLabel) vetoLabel = parsed.vetoLabel;
         } catch {
           // keep summary
         }
+
+        const chipsHtml =
+          pros.length > 0 || cons.length > 0
+            ? `<div class="tradeoff-chips">
+                 ${pros.map((p) => `<span class="chip-pro">✓ ${escapeHtml(p)}</span>`).join('')}
+                 ${cons.map((c) => `<span class="chip-con">⚠ ${escapeHtml(c)}</span>`).join('')}
+               </div>`
+            : '';
+
         return `
           <div class="decision-card" data-esc="${escapeHtml(card.escalationId)}">
             <div class="decision-card-head">
@@ -657,10 +747,11 @@ function renderResidentPanel(): void {
             </div>
             <div class="decision-card-title">${escapeHtml(title)}</div>
             <div class="decision-card-summary">${escapeHtml(summary)}</div>
+            ${chipsHtml}
             <div class="decision-card-actions">
-              <button class="btn btn-sm btn-primary" data-act="APPROVED">Approve</button>
-              <button class="btn btn-sm btn-secondary" data-act="COUNTERED">Counter</button>
-              <button class="btn btn-sm btn-veto" data-act="REJECTED">Veto</button>
+              <button class="btn btn-sm btn-primary" data-act="APPROVED">${escapeHtml(approveLabel)}</button>
+              <button class="btn btn-sm btn-secondary" data-act="COUNTERED">${escapeHtml(counterLabel)}</button>
+              <button class="btn btn-sm btn-veto" data-act="REJECTED">${escapeHtml(vetoLabel)}</button>
             </div>
           </div>`;
       })
@@ -677,15 +768,21 @@ function renderResidentPanel(): void {
         try {
           const result = await client.resolveEscalation(state.resident.residentId, escId, decision);
           if (result.succeeded) {
+            sound.playCelebrate();
             showToast(
-              decision === 'APPROVED'
-                ? 'Approved! Neighborhood construction updated.'
-                : `Decision recorded (${formatEnum(decision)}).`,
+              result.message ??
+                (decision === 'APPROVED'
+                  ? 'Approved! Neighborhood state & rapport updated.'
+                  : `Decision recorded (${formatEnum(decision)}).`),
             );
+            state.season = await client.fetchSeason(state.shardId);
+            if (state.season) {
+              renderer.setSeasonVisual(state.season.theme, state.season.progressPoints / Math.max(1, state.season.goalPoints));
+            }
             await refreshMapAndTimelapse();
             await refreshResidentState();
           } else {
-            showToast(result.message ?? 'Could not resolve decision card.');
+            showToast(result.message ?? 'Could not resolve dilemma.');
             btn.disabled = false;
           }
         } catch (err) {
@@ -732,7 +829,9 @@ function renderResidentPanel(): void {
     })
     .join('');
 
-  // ── TAB 3: Stage 2 Co-Owned Landmark Hangouts + Zoning Districts ──
+  // ── TAB 3: Neighbor Sparks + Stage 2 Co-Owned Landmark Hangouts + Zoning Districts ──
+  renderNeighborSparks();
+
   const resLmEl = el('res-landmarks-list');
   if (myLandmarks.length === 0) {
     resLmEl.innerHTML =
@@ -741,13 +840,15 @@ function renderResidentPanel(): void {
     resLmEl.innerHTML = myLandmarks
       .map((lm) => {
         const title = formatLandmarkTitle(lm.landmarkZoneId, lm.blueprintId);
+        const lvl = state.season?.landmarkLevels?.[lm.landmarkZoneId] ?? 1;
+        const lvlBadge = lvl > 1 ? `<span class="level-pill">Lv.${lvl}</span>` : '';
         const ownerChips = lm.coOwners
           .map((o) => `<span class="coowner-chip">${escapeHtml(resolveUserName(o.userId))}</span>`)
           .join('');
         return `
         <div class="mini-card" data-open-chat="${escapeHtml(lm.landmarkZoneId)}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-            <strong>${escapeHtml(lm.landmarkZoneId)} · ${escapeHtml(title)}</strong>
+            <strong>${escapeHtml(lm.landmarkZoneId)} · ${escapeHtml(title)}${lvlBadge}</strong>
             <button type="button" class="btn btn-social btn-sm">Chat</button>
           </div>
           <div class="coowner-chips">${ownerChips}</div>
@@ -778,6 +879,145 @@ function renderResidentPanel(): void {
           .join('');
 
   renderActivityFeeds();
+}
+
+function renderSeasonStrip(): void {
+  const s = state.season;
+  if (!s) return;
+  const icon = s.theme === 'BLOSSOM_CANOPY' ? '🌸' : '🏮';
+  el('season-title').textContent = `${icon} Season ${s.seasonNumber} · ${s.title}`;
+  el('season-pts').textContent = `${s.progressPoints} / ${s.goalPoints}`;
+  const pct = Math.min(100, Math.max(4, Math.round((s.progressPoints / Math.max(1, s.goalPoints)) * 100)));
+  el('season-bar-fill').style.width = `${pct}%`;
+}
+
+function renderAgentVoiceBox(): void {
+  const box = el('agent-voice-box');
+  if (!state.lastAgentVoice) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  box.classList.toggle('thinking', Boolean(state.lastAgentVoice.thinking));
+  box.innerHTML = `
+    <div class="agent-voice-speaker">💬 ${escapeHtml(state.lastAgentVoice.speaker)} ${state.lastAgentVoice.thinking ? '· thinking…' : 'replied'}</div>
+    <div>"${escapeHtml(state.lastAgentVoice.thought)}"</div>
+  `;
+}
+
+function renderNeighborSparks(): void {
+  const list = el('res-sparks-list');
+  if (state.sparks.length === 0) {
+    list.innerHTML = '<div class="muted">As your agent trades and co-builds, your strongest neighbor sparks appear here.</div>';
+    return;
+  }
+
+  list.innerHTML = state.sparks
+    .slice(0, 4)
+    .map(
+      (sp) => `
+      <div class="spark-card">
+        <div class="spark-head">
+          <strong>${escapeHtml(sp.displayName)} ${sp.plotId ? `<span class="muted">· Plot #${sp.plotId}</span>` : ''}</strong>
+          <span class="spark-stage">${sp.rapportPercent}% · ${escapeHtml(sp.stageLabel)}</span>
+        </div>
+        <div class="spark-rapport-bar"><div class="spark-rapport-fill" style="width:${sp.rapportPercent}%"></div></div>
+        <div class="spark-story">${escapeHtml(sp.sharedStory)}</div>
+        <div class="spark-foot">
+          <span class="muted">${escapeHtml(formatEnum(sp.specialty))}</span>
+          ${
+            sp.sharedLandmarkZoneId
+              ? `<button type="button" class="btn btn-social btn-sm" data-spark-chat="${escapeHtml(sp.sharedLandmarkZoneId)}">Say Hi at ${escapeHtml(sp.sharedLandmarkZoneId)}</button>`
+              : sp.plotId
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-spark-locate="${sp.plotId}">⌖ Visit Plot</button>`
+                : ''
+          }
+        </div>
+      </div>`,
+    )
+    .join('');
+
+  list.querySelectorAll<HTMLButtonElement>('[data-spark-chat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const lm = state.map?.landmarks.find((x) => x.landmarkZoneId === btn.dataset.sparkChat);
+      if (lm) void openLandmarkChat(lm);
+    });
+  });
+
+  list.querySelectorAll<HTMLButtonElement>('[data-spark-locate]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pid = Number(btn.dataset.sparkLocate);
+      if (pid) {
+        renderer.setSelection(pid, null);
+        renderer.panToPlot(pid);
+      }
+    });
+  });
+}
+
+function renderMorningGazette(): void {
+  const g = state.gazette;
+  if (!g) return;
+  el('gazette-kicker').textContent = `THE DISTRICT 50 GAZETTE · DAY ${g.dayNumber} DISPATCH`;
+  el('gazette-headline').textContent = g.headline;
+  el('gazette-ai-pill').textContent = g.poweredByGemma4 ? '✦ Written by Gemma 4' : '✦ Live Edition';
+
+  const beatsEl = el('gazette-highlights');
+  beatsEl.innerHTML = g.highlights
+    .map((h, i) => {
+      const hasTarget = Boolean(h.focusPlotId || h.focusLandmarkZoneId);
+      return `
+        <div class="gazette-beat">
+          <span>${escapeHtml(h.text)}</span>
+          ${
+            hasTarget
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-fly-idx="${i}">⌖ Fly</button>`
+              : ''
+          }
+        </div>`;
+    })
+    .join('');
+
+  beatsEl.querySelectorAll<HTMLButtonElement>('[data-fly-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const h = g.highlights[Number(btn.dataset.flyIdx)];
+      if (!h) return;
+      el('gazette-modal').classList.add('hidden');
+      sound.playTap();
+      if (h.focusLandmarkZoneId) {
+        renderer.setSelection(null, h.focusLandmarkZoneId);
+        renderer.panToLandmark(h.focusLandmarkZoneId);
+      } else if (h.focusPlotId) {
+        renderer.setSelection(h.focusPlotId, null);
+        renderer.panToPlot(h.focusPlotId);
+      }
+    });
+  });
+
+  el('gazette-focus').innerHTML = `<strong>Today's Focus:</strong> ${escapeHtml(g.suggestedHumanFocus)}`;
+
+  const s = g.season;
+  const pct = Math.min(100, Math.round((s.progressPoints / Math.max(1, s.goalPoints)) * 100));
+  el('gazette-season-card').innerHTML = `
+    <div class="season-head">
+      <span class="season-title">🏮 Season ${s.seasonNumber}: ${escapeHtml(s.title)}</span>
+      <span class="season-pts">${s.progressPoints} / ${s.goalPoints}</span>
+    </div>
+    <div class="muted" style="margin-bottom:6px">${escapeHtml(s.description)}</div>
+    <div class="season-bar"><div class="season-bar-fill" style="width:${pct}%"></div></div>
+  `;
+}
+
+async function openMorningGazette(): Promise<void> {
+  if (!state.resident) return;
+  sound.playChime();
+  el('gazette-modal').classList.remove('hidden');
+  state.gazette = await client.fetchMorningGazette(state.resident.residentId);
+  if (state.gazette) {
+    state.season = state.gazette.season;
+    renderSeasonStrip();
+    renderMorningGazette();
+  }
 }
 
 function renderActivityFeeds(): void {
@@ -816,6 +1056,30 @@ async function openLandmarkChat(lm: LandmarkSnapshot): Promise<void> {
   el('chat-coowners').innerHTML =
     `<strong>Co-owners:</strong> ` +
     lm.coOwners.map((o) => `<span class="coowner-chip">${escapeHtml(resolveUserName(o.userId))}</span>`).join('');
+
+  // Shared-history icebreaker strip turning Stage 2 chat into a warm, natural conversation!
+  const iceEl = el('chat-icebreaker');
+  const otherSpark = state.sparks.find((s) => s.sharedLandmarkZoneId === lm.landmarkZoneId);
+  const starters = [
+    `Love how ${title} turned out!`,
+    `Should we upgrade ${lm.landmarkZoneId} for the Lantern Festival?`,
+    `Anyone up for a craft trade this evening?`,
+  ];
+  iceEl.classList.remove('hidden');
+  iceEl.innerHTML = `
+    <div><strong>✨ Shared Spark:</strong> ${escapeHtml(otherSpark ? otherSpark.sharedStory : `You co-founded ${title} together across distinct craft specialties.`)}</div>
+    <div class="icebreaker-chips">
+      ${starters.map((s) => `<button type="button" class="icebreaker-btn" data-starter="${escapeHtml(s)}">${escapeHtml(s)}</button>`).join('')}
+    </div>
+  `;
+  iceEl.querySelectorAll<HTMLButtonElement>('[data-starter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = el<HTMLInputElement>('chat-input');
+      inp.value = btn.dataset.starter ?? '';
+      inp.focus();
+    });
+  });
+
   el('chat-drawer').classList.remove('hidden');
 
   await client.joinLandmarkRoom(state.shardId, lm.landmarkZoneId);
@@ -1140,8 +1404,23 @@ async function enterResidentMode(residentId: string, issuedAccessToken?: string 
     window.localStorage.setItem('d50_resident_id', residentId);
     renderer.setHomePlot(state.resident.ownedPlotId);
     await refreshResidentState();
+
+    // Keep mature neighborhoods engaging: automatically draw a fresh civic dilemma if 0 pending
+    if (state.escalations.length === 0) {
+      state.escalations = await client.ensureFreshDilemma(residentId, false);
+    }
+
     renderTopBar();
     renderContextDock();
+
+    // Pop a welcoming live speech bubble above your home plot!
+    if (state.resident.ownedPlotId) {
+      const greeting =
+        state.escalations.length > 0
+          ? `Welcome back! I flagged ${state.escalations.length} civic dilemma waiting for your call.`
+          : `All quiet on Plot #${state.resident.ownedPlotId} — ready for your next steering note!`;
+      renderer.showSpeechBubble(state.resident.ownedPlotId, shortName(state.resident.displayName), greeting, 'FRIENDLY');
+    }
 
     // Upgrade to live SignalR MessagePack push channel asynchronously without blocking instant UI render
     void (async () => {
@@ -1173,14 +1452,21 @@ async function enterSpectatorMode(): Promise<void> {
 
 async function refreshResidentState(): Promise<void> {
   if (!state.resident) return;
-  const [snap, escalations, notifs] = await Promise.all([
+  const [snap, escalations, notifs, sparks, season] = await Promise.all([
     client.getResidentSnapshot(state.resident.residentId),
     client.getPendingEscalations(state.resident.residentId),
     client.fetchNotifications(state.resident.userId),
+    client.fetchNeighborSparks(state.resident.residentId),
+    client.fetchSeason(state.shardId),
   ]);
   state.resident = snap;
   state.escalations = escalations;
   state.notifications = notifs;
+  state.sparks = sparks;
+  if (season) {
+    state.season = season;
+    renderer.setSeasonVisual(season.theme, season.progressPoints / Math.max(1, season.goalPoints));
+  }
   renderer.setHomePlot(snap.ownedPlotId);
   renderTopBar();
   renderContextDock();
@@ -1230,6 +1516,37 @@ function bindUiEvents(): void {
     state.showCovenants = !state.showCovenants;
     renderer.setShowCovenants(state.showCovenants);
     el('btn-toggle-covenants').classList.toggle('active', state.showCovenants);
+    sound.playTap();
+  });
+
+  // Morning Gazette modal controls
+  el('btn-open-gazette').addEventListener('click', () => void openMorningGazette());
+  el('btn-close-gazette').addEventListener('click', () => el('gazette-modal').classList.add('hidden'));
+  el('btn-gazette-dismiss').addEventListener('click', () => el('gazette-modal').classList.add('hidden'));
+  el('btn-gazette-dilemmas').addEventListener('click', async () => {
+    el('gazette-modal').classList.add('hidden');
+    state.selected = null;
+    setActiveTab('agent');
+    if (state.resident && state.escalations.length === 0) {
+      state.escalations = await client.ensureFreshDilemma(state.resident.residentId, false);
+    }
+    renderContextDock();
+  });
+
+  // Cozy Web Audio toggle
+  el('btn-sound-toggle').addEventListener('click', () => {
+    const on = sound.toggle();
+    el('sound-icon').textContent = on ? '🔊' : '🔇';
+    el('btn-sound-toggle').title = on ? 'Cozy Soundscape (On)' : 'Cozy Soundscape (Muted)';
+  });
+
+  // Draw next Civic Dilemma manually when caught up
+  el('btn-draw-dilemma').addEventListener('click', async () => {
+    if (!state.resident) return;
+    sound.playTap();
+    state.escalations = await client.ensureFreshDilemma(state.resident.residentId, true);
+    renderContextDock();
+    showToast('New civic dilemma arrived from your neighbors!');
   });
 
   // Tab bar in unified Resident dock
@@ -1369,7 +1686,7 @@ function bindUiEvents(): void {
     }
   });
 
-  // Daily steering directive
+  // Daily steering directive -> immediate non-blocking feedback + live async Gemma 4 speech bubble!
   el<HTMLFormElement>('directive-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.resident) return;
@@ -1382,8 +1699,26 @@ function bindUiEvents(): void {
     feedback.classList.remove('hidden', 'error');
     if (res.succeeded) {
       input.value = '';
-      feedback.textContent = 'Saved! Your agent will follow this on its next turn.';
+      sound.playChime();
+      feedback.classList.add('hidden');
+      const speaker = shortName(state.resident.displayName);
+      state.lastAgentVoice = { speaker, thought: 'Listening & crafting a reply…', thinking: true };
+      renderAgentVoiceBox();
       await refreshResidentState();
+
+      // Fallback poll if SignalR WebSocket wasn't connected (HTTP-only clients still see Gemma 4's reply!)
+      const targetRid = state.resident.residentId;
+      window.setTimeout(async () => {
+        if (state.lastAgentVoice?.thinking) {
+          const speeches = await client.fetchRecentSpeech(state.shardId);
+          const mine = speeches.find((s) => s.residentId === targetRid);
+          if (mine) {
+            state.lastAgentVoice = { speaker: mine.displayName, thought: mine.thought, thinking: false };
+            renderAgentVoiceBox();
+            renderer.showSpeechBubble(mine.plotId, mine.displayName, mine.thought, mine.mood);
+          }
+        }
+      }, 3600);
     } else {
       feedback.classList.add('error');
       feedback.textContent = res.message ?? 'Could not submit steering note.';
@@ -1524,6 +1859,10 @@ async function bootstrap(): Promise<void> {
 
   try {
     state.tempo = await client.fetchTempo(state.shardId);
+    state.season = await client.fetchSeason(state.shardId);
+    if (state.season) {
+      renderer.setSeasonVisual(state.season.theme, state.season.progressPoints / Math.max(1, state.season.goalPoints));
+    }
     await refreshDirectory();
     await refreshMapAndTimelapse();
 
@@ -1536,11 +1875,40 @@ async function bootstrap(): Promise<void> {
     } else if (savedResidentId && state.map?.plots.some((p) => p.ownerResidentId === savedResidentId)) {
       await enterResidentMode(savedResidentId);
     }
+
+    if (urlParams.get('gazette') === '1' && state.resident) {
+      await openMorningGazette();
+    }
   } catch (err) {
     state.connected = false;
     renderTopBar();
     showToast(`Could not connect to District 50 server. (${err instanceof Error ? err.message : ''})`);
   }
+
+  // Gentle living-world ambient neighbor chatter & visual trade arcs every 13s so the town feels alive
+  let ambientIdx = 0;
+  const ambientLines = [
+    'Fresh Timber planks stacked — anyone trading Flora today?',
+    'Loving the warm lanterns along the Botanical Conservatory!',
+    'Corner Café espresso patio is buzzing this evening.',
+    'Keeping Maple Quiet Quarter peaceful and green.',
+    'Anyone backing the Night Market acoustic salon?',
+  ];
+  window.setInterval(() => {
+    if (!state.map || state.tlPlaying) return;
+    const claimed = state.map.plots.filter((p) => p.ownerResidentId);
+    if (claimed.length >= 2) {
+      const speakerPlot = claimed[ambientIdx % claimed.length];
+      const partnerPlot = claimed[(ambientIdx + 5) % claimed.length];
+      const speakerName = resolveResidentName(speakerPlot.ownerResidentId);
+      const line = ambientLines[ambientIdx % ambientLines.length];
+      renderer.showSpeechBubble(speakerPlot.plotId, speakerName, line, ambientIdx % 3 === 0 ? 'CELEBRATE' : 'FRIENDLY');
+      if (ambientIdx % 2 === 1) {
+        renderer.triggerTradeArc(speakerPlot.plotId, partnerPlot.plotId);
+      }
+      ambientIdx++;
+    }
+  }, 13000);
 
   window.setInterval(() => {
     if (state.mode === 'spectator' && !state.tlPlaying) {
