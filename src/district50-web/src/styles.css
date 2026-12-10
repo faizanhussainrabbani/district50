@@ -1863,3 +1863,272 @@ body,
   border: 1px solid rgba(166, 108, 18, 0.28);
   font-size: 12.5px;
 }
+
+/* ── Simplified Concept C House & Landmark Miniature Stage ─────────────── */
+
+.house-hero-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: #f8f3ea;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  cursor: pointer;
+  perspective: 720px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 4px 14px rgba(26, 33, 28, 0.06);
+  transition: border-color 0.18s ease, box-shadow 0.22s ease;
+}
+
+.house-hero-stage:hover {
+  border-color: var(--border-strong);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 10px 22px rgba(26, 33, 28, 0.11);
+}
+
+.house-hero-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 51%;
+  display: block;
+  transform: scale(1.0);
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), filter 0.3s ease;
+  will-change: transform;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.house-hero-stage:hover .house-hero-img {
+  transform: scale(1.04) translateY(-2px);
+}
+
+.house-hero-stage[data-time='dusk'] .house-hero-img,
+.showcase-stage[data-time='dusk'] .showcase-img {
+  filter: saturate(1.04) sepia(0.03);
+}
+
+.house-hero-stage[data-time='night'] .house-hero-img,
+.showcase-stage[data-time='night'] .showcase-img {
+  filter: brightness(0.97) contrast(1.03);
+}
+
+.house-pill-tl,
+.house-pill-bl {
+  position: absolute;
+  left: 10px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+  letter-spacing: 0.02em;
+}
+
+.house-pill-tl {
+  top: 10px;
+  background: rgba(252, 250, 244, 0.9);
+  color: var(--ink);
+  border: 1px solid rgba(26, 33, 28, 0.12);
+}
+
+.house-pill-tl.vacant {
+  background: rgba(226, 242, 232, 0.94);
+  color: var(--forest);
+  border-color: rgba(45, 98, 65, 0.26);
+}
+
+.house-pill-tl.landmark {
+  background: rgba(255, 245, 217, 0.94);
+  color: #8c510a;
+  border-color: rgba(166, 108, 18, 0.3);
+}
+
+.house-pill-bl {
+  bottom: 10px;
+  background: rgba(26, 33, 28, 0.72);
+  color: #fcfaf4;
+}
+
+.house-expand-btn {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(26, 33, 28, 0.14);
+  background: rgba(252, 250, 244, 0.9);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.house-expand-btn:hover {
+  background: #fff;
+  transform: scale(1.06);
+}
+
+/* Onboarding Step 3 Visual Architecture Picker Cards */
+
+.choice-card.aesthetic-card {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 8px 8px 10px;
+  gap: 8px;
+}
+
+.aesthetic-thumb-wrap {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #f8f3ea;
+  border: 1px solid var(--border);
+}
+
+.aesthetic-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 51%;
+  transform: scale(1.0);
+  display: block;
+}
+
+/* Full House & Landmark Close-Up Showcase Modal */
+
+.showcase-card {
+  position: relative;
+  max-width: 720px;
+  padding: 0;
+  overflow: hidden;
+}
+
+.showcase-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 3;
+  background: rgba(252, 250, 244, 0.92);
+  border: 1px solid var(--border);
+}
+
+.showcase-grid {
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  min-height: 360px;
+}
+
+.showcase-stage {
+  position: relative;
+  background: #f8f3ea;
+  border-right: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  perspective: 900px;
+}
+
+.showcase-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 52%;
+  display: block;
+  transform: scale(1.06);
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.showcase-info {
+  padding: 22px 24px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.showcase-info h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
+  line-height: 1.2;
+}
+
+.showcase-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.showcase-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.showcase-metric {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.showcase-metric span {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.showcase-metric strong {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.showcase-quote {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: #fffdf8;
+  border: 1px solid rgba(200, 90, 48, 0.26);
+  border-left: 3.5px solid var(--accent);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.showcase-actions {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .showcase-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .showcase-stage {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    aspect-ratio: 4 / 3;
+  }
+}

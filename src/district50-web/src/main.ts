@@ -562,6 +562,218 @@ function renderSpectatorPanel(): void {
   renderActivityFeeds();
 }
 
+// ── Simplified Concept C House & Landmark Miniatures ────────────────────────────────────────
+
+function getAestheticMiniature(aesthetic?: AestheticTag | string | null): string {
+  const normalized = (aesthetic ?? '').toUpperCase();
+  if (normalized === 'GARDEN_COTTAGE' || normalized.includes('COTTAGE')) {
+    return '/assets/houses/cozy-cottage.jpg';
+  }
+  if (normalized === 'NEO_BRUTALIST' || normalized.includes('BRUTAL')) {
+    return '/assets/houses/brutalist-concrete.jpg';
+  }
+  if (normalized === 'RETRO_NEON' || normalized.includes('NEON')) {
+    return '/assets/houses/retro-neon.jpg';
+  }
+  return '/assets/houses/minimalist-timber.jpg';
+}
+
+function getPlotMiniature(plot: PlotSnapshot): string {
+  if (!plot.ownerResidentId) {
+    return '/assets/houses/vacant-plot.jpg';
+  }
+  return getAestheticMiniature(plot.aesthetic);
+}
+
+function getLandmarkMiniature(lm: LandmarkSnapshot): string {
+  const key = `${lm.landmarkZoneId} ${lm.blueprintId ?? ''}`.toUpperCase();
+  if (key.includes('CONSERVATORY') || key.includes('BOTANICAL') || key.includes('PARK') || key.includes('LM-2') || key.includes('LM-7')) {
+    return '/assets/houses/landmark-conservatory.jpg';
+  }
+  return '/assets/houses/landmark-pavilion.jpg';
+}
+
+function getDaylightPhase(): 'day' | 'dusk' | 'night' {
+  const tick = state.map?.currentTick ?? 40;
+  const hour = Math.floor(((tick % 96) * 15) / 60);
+  if (hour >= 17 && hour <= 20) return 'dusk';
+  if (hour >= 21 || hour <= 5) return 'night';
+  return 'day';
+}
+
+function attachMiniatureTilt(stageEl: HTMLElement, imgEl: HTMLImageElement, baseScale: number): void {
+  if (stageEl.dataset.tiltBound === '1') return;
+  stageEl.dataset.tiltBound = '1';
+  stageEl.addEventListener('pointermove', (ev) => {
+    const rect = stageEl.getBoundingClientRect();
+    const nx = ((ev.clientX - rect.left) / Math.max(1, rect.width) - 0.5) * 2;
+    const ny = ((ev.clientY - rect.top) / Math.max(1, rect.height) - 0.5) * 2;
+    const rotY = nx * 5;
+    const rotX = -ny * 4;
+    imgEl.style.transform = `scale(${(baseScale + 0.04).toFixed(2)}) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg) translateY(-2px)`;
+  });
+  stageEl.addEventListener('pointerleave', () => {
+    imgEl.style.transform = '';
+  });
+}
+
+function closeHouseShowcase(): void {
+  el('house-showcase-modal').classList.add('hidden');
+}
+
+function openPlotShowcase(plot: PlotSnapshot): void {
+  const ownerEntry = plot.ownerResidentId ? state.directoryByResident.get(plot.ownerResidentId) : undefined;
+  const ownerLabel = ownerEntry ? ownerEntry.displayName : resolveResidentName(plot.ownerResidentId, true);
+  const covenant = state.map?.activeCovenants.find((c) => c.plotIds.includes(plot.plotId));
+  const isVacant = !plot.ownerResidentId;
+  const daylight = getDaylightPhase();
+
+  const stage = el<HTMLDivElement>('showcase-stage');
+  const img = el<HTMLImageElement>('showcase-img');
+  stage.dataset.time = daylight;
+  img.src = getPlotMiniature(plot);
+  img.alt = isVacant ? `Vacant Plot #${plot.plotId}` : `${ownerLabel}'s ${formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER')} home`;
+  attachMiniatureTilt(stage, img, 1.06);
+
+  const tierPill = el('showcase-tier-pill');
+  tierPill.className = `house-pill-tl ${isVacant ? 'vacant' : ''}`;
+  tierPill.textContent = isVacant
+    ? 'Open Plot'
+    : plot.buildProgress < 1
+      ? `Tier ${plot.tier} · ${Math.round(plot.buildProgress * 100)}% Built`
+      : `Tier ${plot.tier} · Completed`;
+
+  el('showcase-style-pill').textContent = isVacant
+    ? '7×7 Buildable Lot'
+    : formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER');
+
+  el('showcase-eyebrow').textContent = `PLOT #${String(plot.plotId).padStart(2, '0')} · GRID (${plot.x}, ${plot.y})`;
+  el('showcase-title').textContent = isVacant ? `Vacant Plot #${String(plot.plotId).padStart(2, '0')}` : ownerLabel;
+  el('showcase-subtitle').textContent = isVacant
+    ? 'A sunlit 7×7 corner in District 50 ready for your autonomous resident and workshop.'
+    : `${formatBlueprintLabel(plot.blueprintId)} in ${covenant?.districtName ?? 'Open Neighborhood'}.`;
+
+  const metricsEl = el('showcase-metrics');
+  metricsEl.innerHTML = isVacant
+    ? `
+      <div class="showcase-metric"><span>Status</span><strong>Available Now</strong></div>
+      <div class="showcase-metric"><span>District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Street')}</strong></div>
+      <div class="showcase-metric"><span>Footprint</span><strong>7 × 7 Tiles</strong></div>
+      <div class="showcase-metric"><span>Founding Cohort</span><strong>${state.map?.occupiedSeats ?? 0} / ${state.map?.maxSeats ?? 50} Homes</strong></div>
+    `
+    : `
+      <div class="showcase-metric"><span>Craft Specialty</span><strong>${escapeHtml(ownerEntry ? formatEnum(ownerEntry.specialty) : 'Neighborhood Artisan')}</strong></div>
+      <div class="showcase-metric"><span>Aesthetic Score</span><strong>${plot.aestheticScore} / 100</strong></div>
+      <div class="showcase-metric"><span>Home Tier</span><strong>Tier ${plot.tier} · ${Math.round(plot.buildProgress * 100)}%</strong></div>
+      <div class="showcase-metric"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Neighborhood')}</strong></div>
+    `;
+
+  const quoteEl = el('showcase-quote');
+  const recentSpeech = state.recentSpeech.find((s) => s.plotId === plot.plotId);
+  if (!isVacant && recentSpeech) {
+    quoteEl.textContent = `"${recentSpeech.thought}"`;
+    quoteEl.classList.remove('hidden');
+  } else {
+    quoteEl.classList.add('hidden');
+  }
+
+  const actionsEl = el('showcase-actions');
+  if (isVacant) {
+    actionsEl.innerHTML = `
+      <button type="button" id="btn-sc-claim" class="btn btn-primary btn-sm">Claim Plot #${plot.plotId}</button>
+      <button type="button" id="btn-sc-locate" class="btn btn-ghost btn-sm">⌖ Center on Map</button>
+    `;
+    el('btn-sc-claim').addEventListener('click', () => {
+      closeHouseShowcase();
+      void openOnboardingModal(plot.plotId);
+    });
+  } else {
+    const canSwitch = state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId;
+    actionsEl.innerHTML = `
+      <button type="button" id="btn-sc-locate" class="btn btn-secondary btn-sm">⌖ Center on Map</button>
+      ${canSwitch ? `<button type="button" id="btn-sc-switch" class="btn btn-ghost btn-sm">Switch to ${escapeHtml(shortName(ownerLabel))}</button>` : ''}
+    `;
+    if (canSwitch && plot.ownerResidentId) {
+      const targetId = plot.ownerResidentId;
+      el('btn-sc-switch').addEventListener('click', () => {
+        closeHouseShowcase();
+        state.selected = null;
+        void enterResidentMode(targetId);
+      });
+    }
+  }
+
+  el('btn-sc-locate').addEventListener('click', () => {
+    closeHouseShowcase();
+    renderer.panToPlot(plot.plotId);
+  });
+
+  sound.playTap();
+  el('house-showcase-modal').classList.remove('hidden');
+}
+
+function openLandmarkShowcase(lm: LandmarkSnapshot): void {
+  const title = formatLandmarkTitle(lm.landmarkZoneId, lm.blueprintId);
+  const currentUserId = state.resident?.userId;
+  const isCoOwner =
+    Boolean(currentUserId) && lm.coOwners.some((o) => o.userId === currentUserId && o.role === 'CO_OWNER');
+  const lmLevel = state.season?.landmarkLevels?.[lm.landmarkZoneId] ?? 1;
+
+  const stage = el<HTMLDivElement>('showcase-stage');
+  const img = el<HTMLImageElement>('showcase-img');
+  stage.dataset.time = getDaylightPhase();
+  img.src = getLandmarkMiniature(lm);
+  img.alt = `${title} landmark miniature`;
+  attachMiniatureTilt(stage, img, 1.06);
+
+  const tierPill = el('showcase-tier-pill');
+  tierPill.className = 'house-pill-tl landmark';
+  tierPill.textContent = lm.status === 'COMPLETED' ? `Lv.${lmLevel} · Open Landmark` : `Building · ${Math.round(lm.buildProgress * 100)}%`;
+  el('showcase-style-pill').textContent = `${lm.coOwners.length} Human Co-Owners`;
+
+  el('showcase-eyebrow').textContent = `COMMUNAL LANDMARK · ${lm.landmarkZoneId}`;
+  el('showcase-title').textContent = title;
+  el('showcase-subtitle').textContent =
+    lm.status === 'COMPLETED'
+      ? 'Co-built by District 50 neighbors as a Stage 2 human-only social hangout.'
+      : 'Neighborhood construction is underway — Stage 2 human chat unlocks when complete.';
+
+  el('showcase-metrics').innerHTML = `
+    <div class="showcase-metric"><span>Status</span><strong>${escapeHtml(formatEnum(lm.status))}</strong></div>
+    <div class="showcase-metric"><span>Landmark Level</span><strong>Level ${lmLevel}</strong></div>
+    <div class="showcase-metric"><span>Progress</span><strong>${Math.round(lm.buildProgress * 100)}%</strong></div>
+    <div class="showcase-metric"><span>Co-Owners</span><strong>${lm.coOwners.length} Humans</strong></div>
+  `;
+
+  const quoteEl = el('showcase-quote');
+  if (lm.coOwners.length > 0) {
+    const names = lm.coOwners.slice(0, 5).map((o) => resolveUserName(o.userId)).join(' · ');
+    quoteEl.textContent = `Co-founded by ${names}${lm.coOwners.length > 5 ? ` +${lm.coOwners.length - 5} more` : ''}`;
+    quoteEl.classList.remove('hidden');
+  } else {
+    quoteEl.classList.add('hidden');
+  }
+
+  const actionsEl = el('showcase-actions');
+  actionsEl.innerHTML = `
+    ${lm.status === 'COMPLETED' && isCoOwner ? `<button type="button" id="btn-sc-chat" class="btn btn-social btn-sm">💬 Open Stage 2 Human Chat</button>` : ''}
+    <button type="button" id="btn-sc-locate" class="btn btn-secondary btn-sm">⌖ Center on Map</button>
+  `;
+  if (lm.status === 'COMPLETED' && isCoOwner) {
+    el('btn-sc-chat').addEventListener('click', () => {
+      closeHouseShowcase();
+      void openLandmarkChat(lm);
+    });
+  }
+  el('btn-sc-locate').addEventListener('click', () => {
+    closeHouseShowcase();
+    renderer.panToLandmark(lm.landmarkZoneId);
+  });
+
+  sound.playTap();
+  el('house-showcase-modal').classList.remove('hidden');
+}
+
 // ── Docked Contextual Inspector (Replaces Left Floating Panel) ──────────────────────────────
 
 function renderDockedInspector(): void {
@@ -583,10 +795,28 @@ function renderPlotInspector(plot: PlotSnapshot): void {
 
   const covenant = state.map?.activeCovenants.find((c) => c.plotIds.includes(plot.plotId));
   const isVacant = !plot.ownerResidentId;
+  const miniatureUrl = getPlotMiniature(plot);
+  const daylight = getDaylightPhase();
+  const topPillText = isVacant
+    ? 'Open Plot'
+    : plot.buildProgress < 1
+      ? `Tier ${plot.tier} · ${Math.round(plot.buildProgress * 100)}%`
+      : `Tier ${plot.tier} · Built`;
+  const bottomPillText = isVacant ? '7×7 Buildable Lot' : formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER');
+
+  const heroHtml = `
+    <div id="inspector-hero-stage" class="house-hero-stage" data-time="${daylight}" title="Click for close-up view">
+      <img id="inspector-hero-img" class="house-hero-img" src="${miniatureUrl}" alt="${escapeHtml(bottomPillText)} isometric miniature" />
+      <span class="house-pill-tl ${isVacant ? 'vacant' : ''}">${escapeHtml(topPillText)}</span>
+      <span class="house-pill-bl">${escapeHtml(bottomPillText)}</span>
+      <button type="button" id="btn-inspector-expand" class="house-expand-btn" aria-label="Expand House View" title="View house up close">⤢</button>
+    </div>
+  `;
 
   const body = el('inspector-body');
   if (isVacant) {
     body.innerHTML = `
+      ${heroHtml}
       <p class="muted">This 7×7 sunlit residential plot is open for a Founding 50 resident.</p>
       <div class="kv-row"><span>Status</span><strong>Open Plot</strong></div>
       <div class="kv-row"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Neighborhood')}</strong></div>
@@ -594,11 +824,15 @@ function renderPlotInspector(plot: PlotSnapshot): void {
         <button id="btn-inspect-claim" class="btn btn-primary" style="width: 100%">Claim Plot #${plot.plotId}</button>
       </div>
     `;
+    const stageEl = el<HTMLDivElement>('inspector-hero-stage');
+    attachMiniatureTilt(stageEl, el<HTMLImageElement>('inspector-hero-img'), 1.0);
+    stageEl.addEventListener('click', () => openPlotShowcase(plot));
     el('btn-inspect-claim').addEventListener('click', () => openOnboardingModal(plot.plotId));
     return;
   }
 
   body.innerHTML = `
+    ${heroHtml}
     <div class="kv-row"><span>Resident</span><strong>${escapeHtml(ownerLabel)}</strong></div>
     ${ownerEntry ? `<div class="kv-row"><span>Craft Specialty</span><strong>${escapeHtml(formatEnum(ownerEntry.specialty))}</strong></div>` : ''}
     <div class="kv-row"><span>Architecture</span><strong>${escapeHtml(formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER'))}</strong></div>
@@ -613,6 +847,10 @@ function renderPlotInspector(plot: PlotSnapshot): void {
         : ''
     }
   `;
+
+  const stageEl = el<HTMLDivElement>('inspector-hero-stage');
+  attachMiniatureTilt(stageEl, el<HTMLImageElement>('inspector-hero-img'), 1.0);
+  stageEl.addEventListener('click', () => openPlotShowcase(plot));
 
   if (state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId) {
     const ownerId = plot.ownerResidentId;
@@ -631,6 +869,7 @@ function renderLandmarkInspector(lm: LandmarkSnapshot): void {
   const currentUserId = state.resident?.userId;
   const isCoOwner =
     Boolean(currentUserId) && lm.coOwners.some((o) => o.userId === currentUserId && o.role === 'CO_OWNER');
+  const lmLevel = state.season?.landmarkLevels?.[lm.landmarkZoneId] ?? 1;
 
   const ownerChips =
     lm.coOwners.length > 0
@@ -641,6 +880,12 @@ function renderLandmarkInspector(lm: LandmarkSnapshot): void {
 
   const body = el('inspector-body');
   body.innerHTML = `
+    <div id="inspector-hero-stage" class="house-hero-stage" data-time="${getDaylightPhase()}" title="Click for close-up view">
+      <img id="inspector-hero-img" class="house-hero-img" src="${getLandmarkMiniature(lm)}" alt="${escapeHtml(title)} miniature" />
+      <span class="house-pill-tl landmark">${lm.status === 'COMPLETED' ? `Lv.${lmLevel} · Open` : `Building ${Math.round(lm.buildProgress * 100)}%`}</span>
+      <span class="house-pill-bl">${lm.coOwners.length} Human Co-Owners</span>
+      <button type="button" id="btn-inspector-expand" class="house-expand-btn" aria-label="Expand Landmark View" title="View landmark up close">⤢</button>
+    </div>
     <div class="kv-row"><span>Status</span><strong>${escapeHtml(formatEnum(lm.status))}</strong></div>
     <div class="kv-row"><span>Progress</span><strong>${Math.round(lm.buildProgress * 100)}%</strong></div>
     <div class="kv-row"><span>Human Co-Owners</span><strong>${lm.coOwners.length}</strong></div>
@@ -655,6 +900,10 @@ function renderLandmarkInspector(lm: LandmarkSnapshot): void {
       }
     </div>
   `;
+
+  const stageEl = el<HTMLDivElement>('inspector-hero-stage');
+  attachMiniatureTilt(stageEl, el<HTMLImageElement>('inspector-hero-img'), 1.0);
+  stageEl.addEventListener('click', () => openLandmarkShowcase(lm));
 
   if (lm.status === 'COMPLETED' && isCoOwner) {
     el('btn-open-lm-chat').addEventListener('click', () => openLandmarkChat(lm));
@@ -1330,7 +1579,10 @@ function renderOnboardingStep(): void {
     const grid = el('ob-aesthetic-grid');
     grid.innerHTML = AESTHETICS.map(
       (a) => `
-      <button type="button" class="choice-card ${state.obAesthetic === a.id ? 'selected' : ''}" data-aes="${a.id}">
+      <button type="button" class="choice-card aesthetic-card ${state.obAesthetic === a.id ? 'selected' : ''}" data-aes="${a.id}">
+        <div class="aesthetic-thumb-wrap">
+          <img class="aesthetic-thumb" src="${getAestheticMiniature(a.id)}" alt="${escapeHtml(a.label)} miniature" />
+        </div>
         <div>
           <strong>${escapeHtml(a.label)}</strong>
           <div class="muted">${escapeHtml(a.desc)}</div>
@@ -1519,10 +1771,22 @@ function bindUiEvents(): void {
     sound.playTap();
   });
 
-  // Morning Gazette modal controls
+  // Morning Gazette & House Showcase modal controls
   el('btn-open-gazette').addEventListener('click', () => void openMorningGazette());
   el('btn-close-gazette').addEventListener('click', () => el('gazette-modal').classList.add('hidden'));
   el('btn-gazette-dismiss').addEventListener('click', () => el('gazette-modal').classList.add('hidden'));
+  el('btn-close-showcase').addEventListener('click', () => closeHouseShowcase());
+  el('house-showcase-modal').addEventListener('click', (ev) => {
+    if (ev.target === el('house-showcase-modal')) {
+      closeHouseShowcase();
+    }
+  });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeHouseShowcase();
+      el('gazette-modal').classList.add('hidden');
+    }
+  });
   el('btn-gazette-dilemmas').addEventListener('click', async () => {
     el('gazette-modal').classList.add('hidden');
     state.selected = null;
@@ -1878,6 +2142,33 @@ async function bootstrap(): Promise<void> {
 
     if (urlParams.get('gazette') === '1' && state.resident) {
       await openMorningGazette();
+    }
+
+    const initialPlotParam = urlParams.get('plot');
+    const initialLandmarkParam = urlParams.get('landmark');
+    const openShowcaseParam = urlParams.get('showcase') === '1';
+    if (initialPlotParam && state.map) {
+      const targetPlot = state.map.plots.find((p) => p.plotId === Number(initialPlotParam));
+      if (targetPlot) {
+        state.selected = { kind: 'plot', plot: targetPlot };
+        renderer.setSelection(targetPlot.plotId, null);
+        renderer.panToPlot(targetPlot.plotId);
+        renderContextDock();
+        if (openShowcaseParam) {
+          openPlotShowcase(targetPlot);
+        }
+      }
+    } else if (initialLandmarkParam && state.map) {
+      const targetLm = state.map.landmarks.find((l) => l.landmarkZoneId === initialLandmarkParam);
+      if (targetLm) {
+        state.selected = { kind: 'landmark', landmark: targetLm };
+        renderer.setSelection(null, targetLm.landmarkZoneId);
+        renderer.panToLandmark(targetLm.landmarkZoneId);
+        renderContextDock();
+        if (openShowcaseParam) {
+          openLandmarkShowcase(targetLm);
+        }
+      }
     }
   } catch (err) {
     state.connected = false;
