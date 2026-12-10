@@ -19,13 +19,21 @@ public static class District50GrainsServiceCollectionExtensions
         this IServiceCollection services,
         string connectionString,
         Action<NeighborhoodOptions>? configureNeighborhood = null,
-        Action<InferenceOptions>? configureInference = null)
+        Action<InferenceOptions>? configureInference = null,
+        Action<NotificationDeliveryOptions>? configureNotifications = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
 
         var dataSource = NpgsqlDataSource.Create(connectionString);
         services.AddSingleton(dataSource);
         services.AddSingleton<IDistrict50Repository, PostgresDistrict50Repository>();
+
+        var notifOptions = new NotificationDeliveryOptions();
+        configureNotifications?.Invoke(notifOptions);
+        services.AddSingleton(notifOptions);
+        services.AddSingleton<WebhookNotificationDispatcher>();
+        services.AddHostedService(sp => sp.GetRequiredService<WebhookNotificationDispatcher>());
+        services.AddSingleton<IUserNotificationSink, PostgresUserNotificationSink>();
 
         return AddSharedGrainServices(services, useVirtualClock: false, configureNeighborhood, configureInference);
     }

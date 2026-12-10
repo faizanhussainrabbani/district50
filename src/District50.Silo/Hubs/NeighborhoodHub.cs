@@ -2,9 +2,11 @@ using System.Diagnostics;
 using District50.Contracts;
 using District50.Contracts.Grains;
 using District50.Contracts.Models;
+using District50.Silo.Auth;
 using District50.Silo.Infrastructure;
 using District50.Silo.Moderation;
 using District50.Silo.Telemetry;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using Orleans;
 
@@ -12,9 +14,11 @@ namespace District50.Silo.Hubs;
 
 /// <summary>
 /// Real-time SignalR (MessagePack) hub dedicated to the 50 authenticated residents &amp; Stage 2 landmark chats.
+/// Enforces verified JWT identity (Context.User) on all resident mutations and human-only landmark chat (FR-09).
 /// Read-only public spectators consume Cloudflare CDN-cached HTTP endpoints instead (ADR-004, FR-10).
 /// Strictly obeys NFR-01: zero LLM calls on any hub method.
 /// </summary>
+[Authorize]
 public sealed class NeighborhoodHub(
     IGrainFactory grainFactory,
     ChatModerationService moderation,
@@ -43,7 +47,9 @@ public sealed class NeighborhoodHub(
         try
         {
             var grain = grainFactory.GetGrain<IResidentAgentGrain>(residentId);
-            return await grain.GetSnapshotAsync();
+            var snapshot = await grain.GetSnapshotAsync();
+            EnsureCallerOwnsResident(snapshot);
+            return snapshot;
         }
         finally
         {
@@ -57,6 +63,8 @@ public sealed class NeighborhoodHub(
         try
         {
             var grain = grainFactory.GetGrain<IResidentAgentGrain>(residentId);
+            var snapshot = await grain.GetSnapshotAsync();
+            EnsureCallerOwnsResident(snapshot);
             return await grain.GetPendingEscalationsAsync();
         }
         finally
@@ -71,6 +79,12 @@ public sealed class NeighborhoodHub(
         try
         {
             var grain = grainFactory.GetGrain<IResidentAgentGrain>(residentId);
+            var snapshot = await grain.GetSnapshotAsync();
+            if (!CallerOwnsResident(snapshot))
+            {
+                return CommandResult.Fail("FORBIDDEN", "Authenticated user does not own this resident.");
+            }
+
             return await grain.RecordHumanCheckinAsync();
         }
         finally
@@ -85,6 +99,12 @@ public sealed class NeighborhoodHub(
         try
         {
             var grain = grainFactory.GetGrain<IResidentAgentGrain>(residentId);
+            var snapshot = await grain.GetSnapshotAsync();
+            if (!CallerOwnsResident(snapshot))
+            {
+                return CommandResult.Fail("FORBIDDEN", "Authenticated user does not own this resident.");
+            }
+
             return await grain.SubmitHumanDirectiveAsync(rawDirectiveText, DirectiveKind.DailySteering);
         }
         finally
@@ -99,6 +119,12 @@ public sealed class NeighborhoodHub(
         try
         {
             var grain = grainFactory.GetGrain<IResidentAgentGrain>(residentId);
+            var snapshot = await grain.GetSnapshotAsync();
+            if (!CallerOwnsResident(snapshot))
+            {
+                return CommandResult.Fail("FORBIDDEN", "Authenticated user does not own this resident.");
+            }
+
             var pending = await grain.GetPendingEscalationsAsync();
             var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
             var result = await grain.ResolveEscalationAsync(escalationId, decision, resolutionJson);
@@ -127,10 +153,18 @@ public sealed class NeighborhoodHub(
         var sw = Stopwatch.StartNew();
         try
         {
+            // Strictly derive verified human user ID from JWT claims (ignore spoofed client parameter!)
+            var verifiedUserId = District50AuthService.GetVerifiedUserId(Context.User) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(verifiedUserId))
+            {
+                return [];
+            }
+
+            _ = requestingUserId; // kept in signature for wire compatibility; never trusted for identity
             var key = ShardKeys.LandmarkKey(shardId, landmarkZoneId);
             var landmark = grainFactory.GetGrain<ILandmarkGrain>(key);
-            var messages = await landmark.GetRecentChatMessagesAsync(requestingUserId, 50);
-            return messages.Where(m => !moderation.IsMuted(requestingUserId, m.SenderUserId)).ToArray();
+            var messages = await landmark.GetRecentChatMessagesAsync(verifiedUserId, 50);
+            return messages.Where(m => !moderation.IsMuted(verifiedUserId, m.SenderUserId)).ToArray();
         }
         finally
         {
@@ -143,7 +177,20 @@ public sealed class NeighborhoodHub(
         var sw = Stopwatch.StartNew();
         try
         {
-            var modCheck = moderation.ValidateBeforePost(authenticatedHumanUserId, body);
+            // Strictly derive verified human identity from signed JWT claims (FR-09)
+            var verifiedUserId = District50AuthService.GetVerifiedUserId(Context.User);
+            if (string.IsNullOrWhiteSpace(verifiedUserId))
+            {
+                return CommandResult.Fail("UNAUTHENTICATED", "Verified human JWT session is required.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(authenticatedHumanUserId)
+                && !string.Equals(authenticatedHumanUserId, verifiedUserId, StringComparison.Ordinal))
+            {
+                return CommandResult.Fail("IDENTITY_MISMATCH", "Cannot post as another user.");
+            }
+
+            var modCheck = moderation.ValidateBeforePost(verifiedUserId, body);
             if (!modCheck.Succeeded)
             {
                 return modCheck;
@@ -151,14 +198,14 @@ public sealed class NeighborhoodHub(
 
             var key = ShardKeys.LandmarkKey(shardId, landmarkZoneId);
             var landmark = grainFactory.GetGrain<ILandmarkGrain>(key);
-            var result = await landmark.PostHumanChatMessageAsync(authenticatedHumanUserId, body);
+            var result = await landmark.PostHumanChatMessageAsync(verifiedUserId, body);
             if (result.Succeeded)
             {
                 await Clients.Group(key).SendAsync(
                     "LandmarkChatMessage",
                     shardId,
                     landmarkZoneId,
-                    authenticatedHumanUserId,
+                    verifiedUserId,
                     body,
                     DateTimeOffset.UtcNow);
             }
@@ -168,6 +215,21 @@ public sealed class NeighborhoodHub(
         finally
         {
             District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "hub.landmark_chat"));
+        }
+    }
+
+    private bool CallerOwnsResident(ResidentSnapshotDto snapshot)
+    {
+        var verifiedUserId = District50AuthService.GetVerifiedUserId(Context.User);
+        return !string.IsNullOrWhiteSpace(verifiedUserId)
+               && string.Equals(snapshot.UserId, verifiedUserId, StringComparison.Ordinal);
+    }
+
+    private void EnsureCallerOwnsResident(ResidentSnapshotDto snapshot)
+    {
+        if (!CallerOwnsResident(snapshot))
+        {
+            throw new HubException("Forbidden: authenticated user does not own the requested resident.");
         }
     }
 }

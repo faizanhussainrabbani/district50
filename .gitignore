@@ -27,6 +27,7 @@ appsettings.Local.json
 
 # Self-Hosted Model Weights & Local Caches
 /models/
+/tools/
 *.gguf
 *.onnx
 *.onnx_data

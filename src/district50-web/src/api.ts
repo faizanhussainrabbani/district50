@@ -3,6 +3,7 @@ import { MessagePackHubProtocol } from '@microsoft/signalr-protocol-msgpack';
 import {
   AestheticTag,
   AgentTurnOutcome,
+  AuthSessionResponse,
   CommandResult,
   CraftSpecialty,
   DemoResidentInfo,
@@ -51,6 +52,7 @@ const ESCALATION_ENUM_TO_PASCAL: Record<EscalationStatus, string> = {
  */
 export class District50Client {
   private hub: HubConnection | null = null;
+  private accessToken: string | null = null;
   private onLatencySample: (ms: number, op: string) => void;
   private onMapPush?: (map: MapSnapshot) => void;
   private onLandmarkChatPush?: (msg: LandmarkChatMessage) => void;
@@ -63,6 +65,31 @@ export class District50Client {
     this.onLatencySample = callbacks.onLatencySample;
     this.onMapPush = callbacks.onMapPush;
     this.onLandmarkChatPush = callbacks.onLandmarkChatPush;
+  }
+
+  setAccessToken(token: string | null): void {
+    this.accessToken = token;
+  }
+
+  get hasAccessToken(): boolean {
+    return Boolean(this.accessToken);
+  }
+
+  private authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    if (!this.accessToken) return extra;
+    return { ...extra, Authorization: `Bearer ${this.accessToken}` };
+  }
+
+  async createResidentSession(residentId: string): Promise<AuthSessionResponse> {
+    const res = await fetch('/api/auth/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ residentId }),
+    });
+    if (!res.ok) throw new Error(`Auth session HTTP ${res.status}`);
+    const session = (await res.json()) as AuthSessionResponse;
+    this.accessToken = session.accessToken;
+    return session;
   }
 
   private async measure<T>(op: string, fn: () => Promise<T>): Promise<T> {
@@ -133,7 +160,7 @@ export class District50Client {
     return this.measure('dev.agent_turn', async () => {
       const res = await fetch(
         `/api/dev/shards/${encodeURIComponent(shardId)}/residents/${encodeURIComponent(residentId)}/run-turn`,
-        { method: 'POST' },
+        { method: 'POST', headers: this.authHeaders() },
       );
       if (!res.ok) throw new Error(`Agent turn HTTP ${res.status}`);
       return (await res.json()) as AgentTurnOutcome;
@@ -144,7 +171,7 @@ export class District50Client {
     return this.measure('dev.advance_ticks', async () => {
       const res = await fetch(
         `/api/dev/shards/${encodeURIComponent(shardId)}/advance-ticks?ticks=${encodeURIComponent(String(ticks))}`,
-        { method: 'POST' },
+        { method: 'POST', headers: this.authHeaders() },
       );
       if (!res.ok) throw new Error(`Advance ticks HTTP ${res.status}`);
       return normalizeMapSnapshot(await res.json());
@@ -179,7 +206,9 @@ export class District50Client {
     }
 
     this.hub = new HubConnectionBuilder()
-      .withUrl('/hubs/neighborhood')
+      .withUrl('/hubs/neighborhood', {
+        accessTokenFactory: () => this.accessToken ?? '',
+      })
       .withHubProtocol(new MessagePackHubProtocol())
       .withAutomaticReconnect()
       .configureLogging(LogLevel.Warning)
@@ -226,7 +255,7 @@ export class District50Client {
       if (this.isHubConnected && this.hub) {
         return normalizeResidentSnapshot(await this.hub.invoke('GetResidentSnapshotAsync', residentId));
       }
-      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}`);
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}`, { headers: this.authHeaders() });
       if (!res.ok) throw new Error(`Resident HTTP ${res.status}`);
       return normalizeResidentSnapshot(await res.json());
     });
@@ -237,7 +266,7 @@ export class District50Client {
       if (this.isHubConnected && this.hub) {
         return normalizeEscalations(await this.hub.invoke('GetPendingEscalationsAsync', residentId));
       }
-      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/escalations`);
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/escalations`, { headers: this.authHeaders() });
       if (!res.ok) return [];
       return normalizeEscalations(await res.json());
     });
@@ -250,7 +279,7 @@ export class District50Client {
       }
       const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/directives`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ text: rawText }),
       });
       return normalizeCommandResult(await res.json());
@@ -272,7 +301,7 @@ export class District50Client {
         `/api/residents/${encodeURIComponent(residentId)}/escalations/${encodeURIComponent(escalationId)}/resolve`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: this.authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ decision }),
         },
       );
@@ -288,7 +317,10 @@ export class District50Client {
       if (this.isHubConnected && this.hub) {
         return normalizeCommandResult(await this.hub.invoke('RecordCheckinAsync', residentId));
       }
-      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/checkin`, { method: 'POST' });
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/checkin`, {
+        method: 'POST',
+        headers: this.authHeaders(),
+      });
       return normalizeCommandResult(await res.json());
     });
   }
@@ -307,7 +339,8 @@ export class District50Client {
         return normalizeChatMessages(await this.hub.invoke('GetLandmarkChatHistoryAsync', shardId, zoneId, userId));
       }
       const res = await fetch(
-        `/api/shards/${encodeURIComponent(shardId)}/landmarks/${encodeURIComponent(zoneId)}/chat?userId=${encodeURIComponent(userId)}`,
+        `/api/shards/${encodeURIComponent(shardId)}/landmarks/${encodeURIComponent(zoneId)}/chat`,
+        { headers: this.authHeaders() },
       );
       if (!res.ok) return [];
       return normalizeChatMessages(await res.json());
@@ -335,7 +368,7 @@ export class District50Client {
   ): Promise<void> {
     await fetch(`/api/shards/${encodeURIComponent(shardId)}/landmarks/${encodeURIComponent(zoneId)}/chat/report`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ messageId, reporterUserId, targetUserId, reason }),
     });
   }
@@ -343,13 +376,14 @@ export class District50Client {
   async muteUser(userId: string, targetUserId: string): Promise<void> {
     await fetch(`/api/users/${encodeURIComponent(userId)}/mute/${encodeURIComponent(targetUserId)}`, {
       method: 'POST',
+      headers: this.authHeaders(),
     });
   }
 
   // ── Notification Inbox (FR-11) ────────────────────────────────────────────────────────────
 
   async fetchNotifications(userId: string): Promise<UserNotification[]> {
-    const res = await fetch(`/api/users/${encodeURIComponent(userId)}/notifications`);
+    const res = await fetch(`/api/users/${encodeURIComponent(userId)}/notifications`, { headers: this.authHeaders() });
     if (!res.ok) return [];
     return (await res.json()) as UserNotification[];
   }
@@ -357,7 +391,7 @@ export class District50Client {
   async markNotificationRead(userId: string, notificationId: string): Promise<void> {
     await fetch(
       `/api/users/${encodeURIComponent(userId)}/notifications/${encodeURIComponent(notificationId)}/read`,
-      { method: 'POST' },
+      { method: 'POST', headers: this.authHeaders() },
     );
   }
 }

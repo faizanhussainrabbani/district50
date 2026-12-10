@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using District50.Contracts;
 using District50.Contracts.Grains;
 using District50.Contracts.Models;
@@ -9,10 +12,12 @@ using District50.Domain.Clock;
 using District50.Domain.Economy;
 using District50.Grains;
 using District50.Grains.Notifications;
+using District50.Silo.Auth;
 using District50.Silo.Hubs;
 using District50.Silo.Infrastructure;
 using District50.Silo.Models;
 using District50.Silo.Moderation;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -83,15 +88,18 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
         var allResidentIds = fullMap.Plots.Select(p => p.OwnerResidentId!).ToArray();
         Assert.Equal(50, allResidentIds.Length);
 
-        // Connect 50 simultaneous real SignalR + MessagePack WebSocket resident clients
+        // Connect 50 simultaneous real SignalR + MessagePack WebSocket resident clients with real signed JWTs
+        var auth = app.Services.GetRequiredService<District50AuthService>();
         var residentConnections = new List<HubConnection>(50);
         try
         {
             var hubUrl = new Uri($"{baseAddress}/hubs/neighborhood");
             for (var i = 0; i < 50; i++)
             {
+                var resSnap = await grains.GetGrain<IResidentAgentGrain>(allResidentIds[i]).GetSnapshotAsync();
+                var jwt = auth.IssueToken(resSnap.UserId, resSnap.ResidentId, resSnap.ShardId, resSnap.DisplayName).AccessToken;
                 var conn = new HubConnectionBuilder()
-                    .WithUrl(hubUrl)
+                    .WithUrl(hubUrl, o => o.AccessTokenProvider = () => Task.FromResult<string?>(jwt))
                     .AddMessagePackProtocol()
                     .Build();
                 await conn.StartAsync();
@@ -288,20 +296,37 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
         var baseAddress = GetListeningAddress(app);
         var seeder = app.Services.GetRequiredService<FoundingNeighborhoodSeeder>();
         var moderation = app.Services.GetRequiredService<ChatModerationService>();
+        var auth = app.Services.GetRequiredService<District50AuthService>();
         Assert.NotNull(seeder.DemoResident);
 
+        var ownerToken = auth.IssueToken(seeder.DemoResident.UserId, seeder.DemoResident.ResidentId, ShardKeys.DefaultShardId, seeder.DemoResident.DisplayName).AccessToken;
+        var intruderToken = auth.IssueToken("intruder-human-99", "res-intruder-99", ShardKeys.DefaultShardId, "Intruder").AccessToken;
+
+        // 1. Authenticated non-co-owner cannot post to Stage 2 human chat (FR-09)
+        await using (var intruderConn = new HubConnectionBuilder()
+            .WithUrl(new Uri($"{baseAddress}/hubs/neighborhood"), o => o.AccessTokenProvider = () => Task.FromResult<string?>(intruderToken))
+            .AddMessagePackProtocol()
+            .Build())
+        {
+            await intruderConn.StartAsync();
+            var nonOwnerRes = await intruderConn.InvokeAsync<CommandResult>(
+                "PostLandmarkChatMessageAsync", ShardKeys.DefaultShardId, "LM-1", "intruder-human-99", "Hello!");
+            Assert.False(nonOwnerRes.Succeeded);
+            Assert.Equal("NOT_LANDMARK_CO_OWNER", nonOwnerRes.ErrorCode);
+
+            // Spoofing a co-owner's userId in the payload is ALSO blocked by JWT claim verification!
+            var spoofRes = await intruderConn.InvokeAsync<CommandResult>(
+                "PostLandmarkChatMessageAsync", ShardKeys.DefaultShardId, "LM-1", seeder.DemoResident.UserId, "Spoofed!");
+            Assert.False(spoofRes.Succeeded);
+            Assert.Equal("IDENTITY_MISMATCH", spoofRes.ErrorCode);
+        }
+
         await using var conn = new HubConnectionBuilder()
-            .WithUrl(new Uri($"{baseAddress}/hubs/neighborhood"))
+            .WithUrl(new Uri($"{baseAddress}/hubs/neighborhood"), o => o.AccessTokenProvider = () => Task.FromResult<string?>(ownerToken))
             .AddMessagePackProtocol()
             .Build();
         await conn.StartAsync();
         await conn.InvokeAsync("JoinLandmarkRoomAsync", ShardKeys.DefaultShardId, "LM-1");
-
-        // 1. Non-co-owner cannot post to Stage 2 human chat (FR-09)
-        var nonOwnerRes = await conn.InvokeAsync<CommandResult>(
-            "PostLandmarkChatMessageAsync", ShardKeys.DefaultShardId, "LM-1", "intruder-human-99", "Hello!");
-        Assert.False(nonOwnerRes.Succeeded);
-        Assert.Equal("NOT_LANDMARK_CO_OWNER", nonOwnerRes.ErrorCode);
 
         // 2. Moderation blocks abusive language before hitting grain
         var abusiveRes = await conn.InvokeAsync<CommandResult>(
@@ -364,8 +389,30 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
         Assert.True(admission.SeatGranted, admission.Message);
         Assert.NotNull(admission.AssignedResidentId);
 
-        // Resident snapshot MUST NOT leak private_match_vec or raw behavioral scores (FR-01, FR-04)
-        var rawResidentJson = await http.GetStringAsync($"/api/residents/{admission.AssignedResidentId}");
+        var auth = app.Services.GetRequiredService<District50AuthService>();
+        var elenaToken = auth.IssueToken("human-elena-test", admission.AssignedResidentId, ShardKeys.DefaultShardId, "Elena Lin").AccessToken;
+        var founding1Token = auth.IssueToken("founding-01", "res-f1", ShardKeys.DefaultShardId, "Ada #01").AccessToken;
+
+        // Unauthenticated resident read MUST return 401 Unauthorized (P0 Security!)
+        using (var unauthResp = await http.GetAsync($"/api/residents/{admission.AssignedResidentId}"))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+        }
+
+        // Cross-resident impersonation (founding-01 trying to read Elena's private resident ledger) MUST return 403 Forbidden!
+        using (var crossReq = new HttpRequestMessage(HttpMethod.Get, $"/api/residents/{admission.AssignedResidentId}"))
+        {
+            crossReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", founding1Token);
+            using var crossResp = await http.SendAsync(crossReq);
+            Assert.Equal(HttpStatusCode.Forbidden, crossResp.StatusCode);
+        }
+
+        // Resident snapshot with verified JWT MUST NOT leak private_match_vec or raw behavioral scores (FR-01, FR-04)
+        using var authedReq = new HttpRequestMessage(HttpMethod.Get, $"/api/residents/{admission.AssignedResidentId}");
+        authedReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", elenaToken);
+        using var authedResp = await http.SendAsync(authedReq);
+        authedResp.EnsureSuccessStatusCode();
+        var rawResidentJson = await authedResp.Content.ReadAsStringAsync();
         Assert.DoesNotContain("private_match_vec", rawResidentJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("SocialCadence", rawResidentJson, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("ConflictTolerance", rawResidentJson, StringComparison.OrdinalIgnoreCase);
@@ -375,7 +422,8 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
         Assert.NotNull(updatedSnap);
         Assert.Equal(45, updatedSnap.OccupiedSeats);
 
-        // 4. Moderation report + Notification inbox endpoints respond cleanly
+        // 4. Moderation report + Notification inbox endpoints respond cleanly with verified JWT
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", founding1Token);
         using var repResp = await http.PostAsJsonAsync(
             "/api/shards/district-01/landmarks/LM-1/chat/report",
             new ChatReportBody(Guid.NewGuid(), "founding-01", "founding-02", "Off-topic test report"));
@@ -542,7 +590,31 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
             builder.Services.AddSingleton(clock);
         }
 
-        builder.Services.AddSingleton<ChatModerationService>();
+        var authOptions = new AuthOptions();
+        var authService = new District50AuthService(authOptions);
+        builder.Services.AddSingleton(authOptions);
+        builder.Services.AddSingleton(authService);
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(o =>
+            {
+                o.TokenValidationParameters = authService.CreateValidationParameters();
+                o.Events = new JwtBearerEvents
+                {
+                    OnMessageReceived = ctx =>
+                    {
+                        var token = ctx.Request.Query["access_token"];
+                        if (!string.IsNullOrEmpty(token) && ctx.HttpContext.Request.Path.StartsWithSegments("/hubs/neighborhood"))
+                        {
+                            ctx.Token = token;
+                        }
+
+                        return Task.CompletedTask;
+                    }
+                };
+            });
+        builder.Services.AddAuthorization();
+
+        builder.Services.AddSingleton(_ => new ChatModerationService());
         builder.Services.AddSingleton<FoundingNeighborhoodSeeder>();
         builder.Services.AddSingleton<LiveNeighborhoodCoordinator>();
 
@@ -566,6 +638,8 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
 
         var app = builder.Build();
         app.UseOutputCache();
+        app.UseAuthentication();
+        app.UseAuthorization();
 
         var webDistPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "district50-web", "dist"));
         if (Directory.Exists(webDistPath))
@@ -621,14 +695,26 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
             return Results.Ok(adm);
         });
 
-        app.MapGet("/api/residents/{residentId}", async (string residentId, IGrainFactory g) =>
-            Results.Ok(await g.GetGrain<IResidentAgentGrain>(residentId).GetSnapshotAsync()));
+        app.MapGet("/api/residents/{residentId}", async (string residentId, ClaimsPrincipal user, IGrainFactory g) =>
+        {
+            var snap = await g.GetGrain<IResidentAgentGrain>(residentId).GetSnapshotAsync();
+            var verified = District50AuthService.GetVerifiedUserId(user);
+            return string.Equals(verified, snap.UserId, StringComparison.Ordinal) ? Results.Ok(snap) : Results.Forbid();
+        }).RequireAuthorization();
 
-        app.MapPost("/api/shards/{shardId}/landmarks/{zoneId}/chat/report", (string shardId, string zoneId, ChatReportBody body, ChatModerationService mod) =>
-            Results.Ok(mod.SubmitReport(shardId, zoneId, body.MessageId, body.ReporterUserId, body.TargetUserId, body.Reason)));
+        app.MapPost("/api/shards/{shardId}/landmarks/{zoneId}/chat/report", (string shardId, string zoneId, ChatReportBody body, ClaimsPrincipal user, ChatModerationService mod) =>
+        {
+            var verified = District50AuthService.GetVerifiedUserId(user) ?? body.ReporterUserId;
+            return Results.Ok(mod.SubmitReport(shardId, zoneId, body.MessageId, verified, body.TargetUserId, body.Reason));
+        }).RequireAuthorization();
 
-        app.MapGet("/api/users/{userId}/notifications", (string userId, IUserNotificationSink sink) =>
-            Results.Ok(sink.GetNotificationsForUser(userId, 30)));
+        app.MapGet("/api/users/{userId}/notifications", (string userId, ClaimsPrincipal user, IUserNotificationSink sink) =>
+        {
+            var verified = District50AuthService.GetVerifiedUserId(user);
+            return !string.IsNullOrWhiteSpace(verified) && string.Equals(verified, userId, StringComparison.Ordinal)
+                ? Results.Ok(sink.GetNotificationsForUser(verified, 30))
+                : Results.Forbid();
+        }).RequireAuthorization();
 
         app.MapHub<NeighborhoodHub>("/hubs/neighborhood");
         return app;

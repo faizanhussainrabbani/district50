@@ -46,4 +46,28 @@ public static class District50AiServiceCollectionExtensions
 
         return services;
     }
+
+    /// <summary>
+    /// Activates real local CPU ONNX nomic-embed-text-v1.5 embeddings independently of generative planner mode
+    /// whenever the quantized ONNX model and WordPiece vocab.txt are present on disk (ADR-004, NFR-03).
+    /// </summary>
+    public static bool TryAddDistrict50LocalOnnxEmbeddings(
+        this IServiceCollection services,
+        string modelPath,
+        string vocabPath)
+    {
+        if (!File.Exists(modelPath) || !File.Exists(vocabPath))
+        {
+            return false;
+        }
+
+        var options = new SelfHostedAiOptions
+        {
+            OnnxEmbeddingModelPath = modelPath,
+            OnnxEmbeddingVocabPath = vocabPath
+        };
+
+        services.Replace(ServiceDescriptor.Singleton<ITextEmbedder>(_ => new NomicOnnxEmbedder(options)));
+        return true;
+    }
 }

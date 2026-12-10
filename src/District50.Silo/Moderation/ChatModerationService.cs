@@ -1,13 +1,15 @@
 using System.Collections.Concurrent;
+using Dapper;
 using District50.Contracts.Models;
+using Npgsql;
 
 namespace District50.Silo.Moderation;
 
 /// <summary>
-/// Basic Stage 2 human landmark chat moderation: per-user mute lists, abuse reports,
-/// and per-human burst rate limiting (FR-09). Zero LLM dependency on fast path.
+/// Stage 2 human landmark chat moderation: per-user mute lists, abuse reports,
+/// and per-human burst rate limiting (FR-09). Persists to PostgreSQL when NpgsqlDataSource is configured.
 /// </summary>
-public sealed class ChatModerationService
+public sealed class ChatModerationService(NpgsqlDataSource? dataSource = null)
 {
     private const int MaxMessagesPerMinute = 20;
 
@@ -67,6 +69,18 @@ public sealed class ChatModerationService
 
         var set = _mutesByUser.GetOrAdd(userId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
         set[targetUserId] = 1;
+
+        if (dataSource is not null)
+        {
+            using var conn = dataSource.OpenConnection();
+            conn.Execute(
+                """
+                INSERT INTO user_mutes (user_id, target_user_id)
+                VALUES (@UserId, @TargetUserId)
+                ON CONFLICT DO NOTHING;
+                """,
+                new { UserId = userId, TargetUserId = targetUserId });
+        }
     }
 
     public void UnmuteUser(string userId, string targetUserId)
@@ -75,11 +89,25 @@ public sealed class ChatModerationService
         {
             set.TryRemove(targetUserId, out _);
         }
+
+        if (dataSource is not null)
+        {
+            using var conn = dataSource.OpenConnection();
+            conn.Execute(
+                "DELETE FROM user_mutes WHERE user_id = @UserId AND target_user_id = @TargetUserId;",
+                new { UserId = userId, TargetUserId = targetUserId });
+        }
     }
 
     public IReadOnlyList<string> GetMutedUsers(string userId)
     {
-        if (string.IsNullOrWhiteSpace(userId) || !_mutesByUser.TryGetValue(userId, out var set))
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return [];
+        }
+
+        HydrateMutesIfNeeded(userId);
+        if (!_mutesByUser.TryGetValue(userId, out var set))
         {
             return [];
         }
@@ -87,8 +115,11 @@ public sealed class ChatModerationService
         return set.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
     }
 
-    public bool IsMuted(string viewerUserId, string senderUserId) =>
-        _mutesByUser.TryGetValue(viewerUserId, out var set) && set.ContainsKey(senderUserId);
+    public bool IsMuted(string viewerUserId, string senderUserId)
+    {
+        HydrateMutesIfNeeded(viewerUserId);
+        return _mutesByUser.TryGetValue(viewerUserId, out var set) && set.ContainsKey(senderUserId);
+    }
 
     public ChatModerationReportDto SubmitReport(
         string shardId,
@@ -113,8 +144,36 @@ public sealed class ChatModerationService
         {
         }
 
+        if (dataSource is not null)
+        {
+            using var conn = dataSource.OpenConnection();
+            conn.Execute(
+                """
+                INSERT INTO chat_moderation_reports (report_id, shard_id, landmark_zone_id, message_id, reporter_user_id, target_user_id, reason, created_at)
+                VALUES (@ReportId, @ShardId, @LandmarkZoneId, @MessageId, @ReporterUserId, @TargetUserId, @Reason, @CreatedAt)
+                ON CONFLICT DO NOTHING;
+                """,
+                report);
+        }
+
         return report;
     }
 
     public IReadOnlyList<ChatModerationReportDto> GetRecentReports() => _reports.ToArray();
+
+    private void HydrateMutesIfNeeded(string userId)
+    {
+        if (dataSource is null || string.IsNullOrWhiteSpace(userId) || _mutesByUser.ContainsKey(userId))
+        {
+            return;
+        }
+
+        using var conn = dataSource.OpenConnection();
+        var targets = conn.Query<string>("SELECT target_user_id FROM user_mutes WHERE user_id = @UserId;", new { UserId = userId });
+        var set = _mutesByUser.GetOrAdd(userId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
+        foreach (var t in targets)
+        {
+            set[t] = 1;
+        }
+    }
 }

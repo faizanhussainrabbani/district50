@@ -51,6 +51,19 @@ public sealed partial class FoundingNeighborhoodSeeder(
         var current = await neighborhood.GetMapSnapshotAsync();
         if (current.OccupiedSeats > 0)
         {
+            // Shard already persisted (e.g. PostgreSQL restart): hydrate DemoResident from Plot #1 cleanly!
+            var plot1 = current.Plots.FirstOrDefault(p => p.PlotId == 1 && p.OwnerResidentId is not null)
+                        ?? current.Plots.FirstOrDefault(p => p.OwnerResidentId is not null);
+            if (plot1?.OwnerResidentId is not null)
+            {
+                var snap = await grains.GetGrain<IResidentAgentGrain>(plot1.OwnerResidentId).GetSnapshotAsync();
+                var coOwned = current.Landmarks
+                    .Where(l => l.CoOwners.Any(o => string.Equals(o.UserId, snap.UserId, StringComparison.Ordinal)))
+                    .Select(l => l.LandmarkZoneId)
+                    .ToArray();
+                DemoResident = new DemoResidentInfo(shardId, snap.ResidentId, snap.UserId, snap.DisplayName, plot1.PlotId, coOwned);
+            }
+
             return;
         }
 

@@ -95,6 +95,67 @@ public sealed class PrefixCacheAndPromptBuilderTests(ITestOutputHelper output)
         Assert.Equal(0, stats.TotalSchemaOrParseFailures);
     }
 
+    [Fact]
+    public async Task Gemma4HttpPlanner_ParsesLlamaServerTimingsCacheN_WhenCachedTokensDetailsOmitted()
+    {
+        var handler = new LlamaServerTimingsHandler();
+        using var client = new HttpClient(handler);
+        var metrics = new AiInferenceMetricsTracker();
+        var options = new SelfHostedAiOptions
+        {
+            BaseUrl = "http://127.0.0.1:8000/v1",
+            ModelId = "gemma-4-E2B-it"
+        };
+        var planner = new Gemma4HttpPlanner(client, options, metrics);
+
+        var req = new DeliberationRequestDto(
+            Guid.NewGuid(),
+            "district-01",
+            "res-01",
+            ExpectedStateVersion: 1,
+            TriggerReason: "SCHEDULED_TICK",
+            DynamicContextPrompt: "Resident=Ada; OwnedPlotId=1; CP=10;");
+
+        var res = await planner.PlanActionAsync(req);
+        Assert.True(res.Succeeded, res.FailureReason);
+        var stats = metrics.GetSnapshot();
+        Assert.Equal(1200, stats.TotalPromptTokens);
+        Assert.Equal(980, stats.TotalCachedPromptTokens);
+        Assert.True(stats.PrefixCacheHitRate > 0.80, $"Expected > 80% cache hit from timings.cache_n, got {stats.PrefixCacheHitRate:P2}");
+    }
+
+    private sealed class LlamaServerTimingsHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            const string modelJson = """{"intent_summary":"Scout street","public_thought":"Checking neighbor progress.","action":{"action_type":"IDLE_SCOUT","scout_focus":"NEIGHBORS"}}""";
+            var responseObj = new
+            {
+                id = "chatcmpl-llama-test",
+                choices = new[]
+                {
+                    new { index = 0, message = new { role = "assistant", content = modelJson }, finish_reason = "stop" }
+                },
+                usage = new
+                {
+                    prompt_tokens = 1200,
+                    completion_tokens = 32
+                },
+                timings = new
+                {
+                    cache_n = 980,
+                    prompt_n = 220,
+                    predicted_n = 32
+                }
+            };
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(responseObj), Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
     private sealed class PrefixCacheSimulatingVllmHandler : HttpMessageHandler
     {
         private string? _cachedPrefix;

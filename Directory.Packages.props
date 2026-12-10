@@ -21,7 +21,8 @@
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.5" />
     <PackageVersion Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" />
 
-    <!-- ASP.NET Core SignalR MessagePack & OpenTelemetry -->
+    <!-- ASP.NET Core SignalR MessagePack, Auth & OpenTelemetry -->
+    <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.5" />
     <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.13" />
     <PackageVersion Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="10.0.13" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />

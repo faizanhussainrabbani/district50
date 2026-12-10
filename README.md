@@ -4,7 +4,7 @@
 
 **An agent-native aerial social neighborhood micro-game — built brain-first on `.NET 10 LTS`, `Microsoft Orleans 10.4`, `PostgreSQL + pgvector 0.8.7`, `TypeScript + PixiJS v8`, and 100% self-hosted open-weight AI (`Gemma 4` + local CPU ONNX embeddings).**
 
-> **Status:** Phase 4 Complete — Full Brain-First MVP & Thin Aerial 2.5D Client Ready for Founding 50 Launch (`P95 = 20.03 ms` across 50 Active SignalR Residents + `P95 = 17.94 ms` across 500 Concurrent Spectators · `110 / 110` tests passing)
+> **Status:** Phase 4 + P0 Production Hardening Complete — Real JWT Bearer Auth, Durable PostgreSQL 17 + `pgvector 0.8.7`, Real Local CPU ONNX `nomic-embed-text-v1.5` (`P95 = 9.47 ms`), Real Apple Silicon Metal `Gemma 4 E2B` (`100%` 9-action JSON Schema · `~80%` KV Prefix Cache · `3.17 ms` non-blocking enqueue), `P95 = 19.81 ms` across 50 Active SignalR Residents + `P95 = 9.55 ms` across 500 Spectators · `113 / 113` tests passing
 
 <p align="center">
   <img src="./docs/assets/district50-preview.png" alt="District 50 — Live Aerial 2.5D Isometric Neighborhood Screenshot" width="100%" />
@@ -159,6 +159,7 @@ District 50 persists directly to **PostgreSQL 17 + `pgvector 0.8.7`** via `Npgsq
 - **Migrations (`infra/scripts/migrations/`):**
   - `001_initial_schema.sql` — 18 normalized domain tables, 11 custom indexes (including partial unique ownership index `idx_plots_one_per_resident` and `idx_agent_memories_hnsw`), and `CHECK` constraints enforcing `0 <= available_qty + escrowed_qty <= 100`.
   - `002_orleans_membership_reminders.sql` — Official Microsoft Orleans `v10.4.2` PostgreSQL ADO.NET Cluster Membership and Reminders DDL.
+  - `003_notifications_and_moderation.sql` — Durable `user_notifications` (with optional outbound Discord/Slack/JSON webhook dispatcher via `Notifications:WebhookUrl`), `chat_moderation_reports`, and `user_mutes`.
 
 ---
 
@@ -203,9 +204,11 @@ district50/
     ├── otel-collector-config.yaml            # Local OpenTelemetry OTLP gRPC/HTTP pipeline
     └── scripts/
         ├── dev-llm-macos.sh                  # Apple Silicon Metal llama-server OpenAI-compat helper
+        ├── download-gemma4-macos.sh          # One-command Metal llama-server + Gemma 4 E2B Q4_K_M downloader
         └── migrations/
             ├── 001_initial_schema.sql
-            └── 002_orleans_membership_reminders.sql
+            ├── 002_orleans_membership_reminders.sql
+            └── 003_notifications_and_moderation.sql
 ```
 
 ---
@@ -267,20 +270,29 @@ Supports `--profile Balanced|PolarizedConflict|QuietCozy` and `--planner determi
 docker compose -f infra/docker-compose.yml up -d
 ```
 
-On first boot, PostgreSQL automatically applies `infra/scripts/migrations/001_initial_schema.sql` (18 domain tables + `pgvector 0.8.7` `halfvec(768)` HNSW) and `002_orleans_membership_reminders.sql` (official Orleans `v10.4.2` Membership & Reminders DDL).
+PostgreSQL listens on dedicated local port **`15450`** (`Host=127.0.0.1;Port=15450;Database=district50`), and `District50.Silo` automatically runs forward-only DbUp migrations (`001`–`003`) before Orleans Silo startup whenever `Database:RunMigrationsOnStartup=true`.
 
-### Start Self-Hosted Generative Inference (Phase 2+)
+### Start Self-Hosted Generative & Embedding AI (100% Local, Zero Cloud APIs)
 
-- **macOS Apple Silicon (Native Metal):**
+- **macOS Apple Silicon (Native Metal `Gemma 4 E2B` + CPU ONNX `nomic-embed-text-v1.5`):**
   ```bash
-  ./infra/scripts/dev-llm-macos.sh ./models/gemma-4-E2B-it-Q4_K_M.gguf
+  # 1. Download Metal llama-server (b13099) + Gemma 4 E2B Q4_K_M GGUF (~2.9 GB, auto-resumes via .part)
+  ./infra/scripts/download-gemma4-macos.sh
+
+  # 2. Start local Metal inference server (set DISTRICT50_LLM_PORT=18000 if port 8000 is occupied)
+  DISTRICT50_LLM_PORT=18000 ./infra/scripts/dev-llm-macos.sh ./models/gemma-4-E2B-it-Q4_K_M.gguf
+
+  # 3. Boot District50.Silo wired to real Postgres + real CPU ONNX + real Metal Gemma 4 + JWT Auth
+  ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=http://127.0.0.1:5050 \
+    AI__Provider=SelfHosted AI__BaseUrl=http://127.0.0.1:18000/v1 \
+    dotnet run --project src/District50.Silo
   ```
 - **Linux / NVIDIA CUDA (`vLLM`):**
   ```bash
   docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml up -d
   ```
 
-Both environments expose the identical OpenAI-compatible endpoint at `http://localhost:8000/v1` configured via `AI:BaseUrl` in [src/District50.Silo/appsettings.json](./src/District50.Silo/appsettings.json).
+Both environments expose the identical OpenAI-compatible `/v1` contract configured via `AI:BaseUrl` in [src/District50.Silo/appsettings.json](./src/District50.Silo/appsettings.json). For production deployments, configure a strong `Auth:SigningKey` (`>= 32` chars) or `Auth:OidcAuthority` (Clerk / Auth0 / Entra) — non-Development startup blocks the default dev signing key automatically.
 
 ---
 
@@ -310,6 +322,7 @@ Monetization never sells extra Civic Energy or zoning votes:
 | **Phase 2** | `District50.AI` (`Gemma 4` + CPU ONNX `nomic-embed-text-v1.5`), prefix caching, safety filter | `< 1%` schema/rule rejection, `100%` prompt-injection defense, `> 75%` KV cache hit | **Complete** |
 | **Phase 3** | `District50.HeadlessSim` virtual-clock 7-day (`672 ticks`) 50-agent emergent validation | `0` deadlocks, `>= 2` completed landmarks, distinct quarters, `< 250 KB` 24h timelapse | **Complete** |
 | **Phase 4** | Thin `TypeScript + PixiJS` aerial 2.5D client, timelapse UI, Stage 2 human chat, CDN spectator mode | 50 residents + 500 spectators soak test at end-to-end `P95 < 50 ms`; Founding 50 launch | **Complete** |
+| **P0 Hardening** | Real JWT Bearer auth (+ OIDC plug-in), durable Postgres 17 + `pgvector 0.8.7`, durable notifications/webhooks, real CPU ONNX & Metal `Gemma 4 E2B` | Cold-restart durability, `401`/`403` isolation, real ONNX (`9.5 ms`) + Metal Gemma 4 (`100%` schema, `~80%` KV cache) | **Complete** |
 
 ---
 

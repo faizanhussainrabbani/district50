@@ -345,8 +345,8 @@ function renderResidentPanel(): void {
   if (!res) return;
 
   el('res-transport-badge').textContent = client.isHubConnected
-    ? 'SIGNALR · MESSAGEPACK LIVE'
-    : 'RESIDENT FAST PATH';
+    ? 'JWT VERIFIED · SIGNALR MESSAGEPACK'
+    : 'JWT VERIFIED · RESIDENT FAST PATH';
   el('res-name').textContent = `${res.displayName} (Plot #${res.ownedPlotId ?? '--'})`;
   el('res-cp-chip').textContent = `${res.civicEnergy} / 10 CP`;
   el('res-specialty-tag').textContent = res.specialty;
@@ -779,8 +779,24 @@ function renderOnboardingStep(): void {
 
 // ── Mode Switching & Refresh Loops ──────────────────────────────────────────────────────────
 
-async function enterResidentMode(residentId: string): Promise<void> {
+async function enterResidentMode(residentId: string, issuedAccessToken?: string | null): Promise<void> {
   try {
+    // Reconnect cleanly with a verified signed JWT bound to this resident's human identity
+    await client.disconnectResidentHub();
+    if (issuedAccessToken) {
+      client.setAccessToken(issuedAccessToken);
+      window.localStorage.setItem('d50_access_token', issuedAccessToken);
+    } else {
+      const savedResident = window.localStorage.getItem('d50_resident_id');
+      const savedToken = window.localStorage.getItem('d50_access_token');
+      if (savedResident === residentId && savedToken) {
+        client.setAccessToken(savedToken);
+      } else {
+        const session = await client.createResidentSession(residentId);
+        window.localStorage.setItem('d50_access_token', session.accessToken);
+      }
+    }
+
     await client.connectResidentHub(state.shardId);
     state.mode = 'resident';
     state.resident = await client.getResidentSnapshot(residentId);
@@ -789,7 +805,7 @@ async function enterResidentMode(residentId: string): Promise<void> {
     await refreshResidentState();
     renderTopBar();
     renderInspector();
-    showToast(`Connected via SignalR MessagePack as ${state.resident.displayName}`);
+    showToast(`Signed in via JWT + SignalR MessagePack as ${state.resident.displayName}`);
   } catch (err) {
     showToast(`Could not enter Resident Mode: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -944,7 +960,7 @@ function bindUiEvents(): void {
 
     if (admission.seatGranted && admission.assignedResidentId) {
       showToast(`Welcome to District 50! ${admission.message ?? ''}`);
-      await enterResidentMode(admission.assignedResidentId);
+      await enterResidentMode(admission.assignedResidentId, admission.accessToken);
     } else {
       showToast(admission.message ?? `Added to Waitlist (#${admission.waitlistPosition ?? 1}).`);
     }

@@ -1,20 +1,26 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Security.Claims;
 using District50.AI;
 using District50.Contracts;
 using District50.Contracts.Grains;
 using District50.Contracts.Models;
 using District50.Domain.Economy;
 using District50.Grains;
+using District50.Grains.Grains;
 using District50.Grains.Inference;
 using District50.Grains.Notifications;
+using District50.Silo.Auth;
 using District50.Silo.Hubs;
 using District50.Silo.Infrastructure;
-using District50.Silo.Moderation;
 using District50.Silo.Models;
+using District50.Silo.Moderation;
 using District50.Silo.Telemetry;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.OutputCaching;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.FileProviders;
+using Npgsql;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
@@ -33,12 +39,62 @@ var tempoPreset = Enum.TryParse<ShardTempoPreset>(tempoArg, ignoreCase: true, ou
     ? parsedTempo
     : ShardTempoPreset.Live24MinDay;
 var timeoutSeconds = builder.Configuration.GetValue("AI:DeliberationTimeoutSeconds", defaultValue: 15);
+var webhookUrl = builder.Configuration["Notifications:WebhookUrl"];
 
 var aiProvider = builder.Configuration["AI:Provider"] ?? "DeterministicMock";
 var aiBaseUrl = builder.Configuration["AI:BaseUrl"] ?? "http://localhost:8000/v1";
 var aiModelId = builder.Configuration["AI:ModelId"] ?? "google/gemma-4-E2B-it";
-var onnxModelPath = builder.Configuration["AI:OnnxEmbeddingModelPath"] ?? "./models/nomic-embed-text-v1.5/model_quantized.onnx";
-var onnxVocabPath = builder.Configuration["AI:OnnxEmbeddingVocabPath"] ?? "./models/nomic-embed-text-v1.5/vocab.txt";
+var onnxModelPath = ResolveRepoRelativePath(builder.Configuration["AI:OnnxEmbeddingModelPath"] ?? "./models/nomic-embed-text-v1.5/model_quantized.onnx");
+var onnxVocabPath = ResolveRepoRelativePath(builder.Configuration["AI:OnnxEmbeddingVocabPath"] ?? "./models/nomic-embed-text-v1.5/vocab.txt");
+
+var authOptions = new AuthOptions();
+builder.Configuration.GetSection("Auth").Bind(authOptions);
+if (!builder.Environment.IsDevelopment()
+    && string.IsNullOrWhiteSpace(authOptions.OidcAuthority)
+    && (string.IsNullOrWhiteSpace(authOptions.SigningKey)
+        || string.Equals(authOptions.SigningKey, AuthOptions.DefaultDevSigningKey, StringComparison.Ordinal)
+        || authOptions.SigningKey.Length < 32))
+{
+    throw new InvalidOperationException(
+        "Production startup blocked: configure a strong Auth:SigningKey (>= 32 chars) or Auth:OidcAuthority.");
+}
+
+var authService = new District50AuthService(authOptions);
+builder.Services.AddSingleton(authOptions);
+builder.Services.AddSingleton(authService);
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        if (!string.IsNullOrWhiteSpace(authOptions.OidcAuthority))
+        {
+            options.Authority = authOptions.OidcAuthority;
+            options.Audience = authOptions.Audience;
+        }
+        else
+        {
+            options.TokenValidationParameters = authService.CreateValidationParameters();
+        }
+
+        // Standard SignalR WebSocket bearer transport (?access_token=...)
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var accessToken = context.Request.Query["access_token"];
+                var path = context.HttpContext.Request.Path;
+                if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs/neighborhood"))
+                {
+                    context.Token = accessToken;
+                }
+
+                return Task.CompletedTask;
+            }
+        };
+    });
+
+builder.Services.AddAuthorization();
 
 if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase))
 {
@@ -49,7 +105,8 @@ if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase))
             o.EnableLiveTickReminder = enableLiveTickReminder;
             o.TempoPreset = tempoPreset;
         },
-        configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds);
+        configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds,
+        configureNotifications: o => o.WebhookUrl = webhookUrl);
 }
 else
 {
@@ -62,6 +119,7 @@ else
         configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds);
 }
 
+var onnxEmbeddingsActive = false;
 if (string.Equals(aiProvider, "SelfHosted", StringComparison.OrdinalIgnoreCase))
 {
     builder.Services.AddDistrict50SelfHostedAi(o =>
@@ -72,9 +130,15 @@ if (string.Equals(aiProvider, "SelfHosted", StringComparison.OrdinalIgnoreCase))
         o.OnnxEmbeddingModelPath = onnxModelPath;
         o.OnnxEmbeddingVocabPath = onnxVocabPath;
     });
+    onnxEmbeddingsActive = File.Exists(onnxModelPath) && File.Exists(onnxVocabPath);
+}
+else
+{
+    // Automatically upgrade to real local CPU ONNX nomic-embed-text-v1.5 whenever weights are downloaded!
+    onnxEmbeddingsActive = builder.Services.TryAddDistrict50LocalOnnxEmbeddings(onnxModelPath, onnxVocabPath);
 }
 
-builder.Services.AddSingleton<ChatModerationService>();
+builder.Services.AddSingleton(sp => new ChatModerationService(sp.GetService<NpgsqlDataSource>()));
 builder.Services.AddSingleton<FoundingNeighborhoodSeeder>();
 builder.Services.AddSingleton<LiveNeighborhoodCoordinator>();
 if (enableLiveTickReminder)
@@ -96,6 +160,15 @@ builder.Services.AddCors(options =>
             .AllowCredentials();
     });
 });
+
+if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase) && runMigrations)
+{
+    // Run forward-only SQL migrations BEFORE Orleans Silo starts so Orleans ADO.NET membership & reminders tables exist!
+    var migrationsDir = ResolveRepoRelativePath(
+        builder.Configuration["Database:MigrationsDirectory"] ?? "./infra/scripts/migrations");
+    using var bootstrapLoggerFactory = LoggerFactory.Create(l => l.AddConsole());
+    DatabaseMigrator.RunMigrations(connectionString, migrationsDir, bootstrapLoggerFactory.CreateLogger("DatabaseMigrator"));
+}
 
 builder.UseOrleans(silo =>
 {
@@ -163,24 +236,17 @@ builder.Services.AddOpenTelemetry()
 
 var app = builder.Build();
 
-// Register observable gauge for bounded inference queue depth (NFR-08)
 var dispatcher = app.Services.GetRequiredService<InferenceDispatcher>();
 District50Telemetry.Meter.CreateObservableGauge(
     "district50.inference.queue_depth",
     () => dispatcher.QueuedCount,
     description: "Current pending requests in the bounded IInferencePoolGrain dispatch queue.");
 
-if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase) && runMigrations)
-{
-    var migrationsDir = builder.Configuration["Database:MigrationsDirectory"]
-        ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "infra", "scripts", "migrations"));
-    DatabaseMigrator.RunMigrations(connectionString, migrationsDir, app.Logger);
-}
-
 app.UseCors("District50Client");
 app.UseOutputCache();
+app.UseAuthentication();
+app.UseAuthorization();
 
-// Serve built production thin aerial 2.5D web client bundle when present
 var webDistPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "district50-web", "dist"));
 if (Directory.Exists(webDistPath))
 {
@@ -190,6 +256,39 @@ if (Directory.Exists(webDistPath))
 }
 
 app.MapHealthChecks("/health");
+
+// ── Public Auth Session & Identity Endpoints (P0 Security) ──────────────────────────────────
+
+app.MapPost("/api/auth/session", async (AuthSessionRequestBody body, IGrainFactory grains, District50AuthService jwt) =>
+{
+    if (!enableDevPlaytestControls)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    if (string.IsNullOrWhiteSpace(body.ResidentId))
+    {
+        return Results.BadRequest(CommandResult.Fail("INVALID_RESIDENT", "ResidentId is required."));
+    }
+
+    try
+    {
+        var snap = await grains.GetGrain<IResidentAgentGrain>(body.ResidentId).GetSnapshotAsync();
+        var session = jwt.IssueToken(snap.UserId, snap.ResidentId, snap.ShardId, snap.DisplayName);
+        return Results.Ok(session);
+    }
+    catch (InvalidOperationException)
+    {
+        return Results.NotFound(CommandResult.Fail("RESIDENT_NOT_FOUND", $"Resident '{body.ResidentId}' not found."));
+    }
+});
+
+app.MapGet("/api/auth/me", (ClaimsPrincipal user) =>
+{
+    var userId = District50AuthService.GetVerifiedUserId(user);
+    var residentId = District50AuthService.GetVerifiedResidentId(user);
+    return Results.Ok(new { userId, residentId, name = user.Identity?.Name });
+}).RequireAuthorization();
 
 // ── Cloudflare CDN-cached Read-Only Spectator Endpoints (FR-10, ADR-004, NFR-01) ─────────────
 
@@ -204,6 +303,11 @@ app.MapGet("/api/shards/{shardId}/snapshot", async (string shardId, IGrainFactor
         http.Response.Headers.CacheControl = "public, max-age=3, stale-while-revalidate=5";
         http.Response.Headers.ETag = etag;
         http.Response.Headers["X-District50-Delivery"] = "cdn-spectator-snapshot";
+        http.Response.Headers["X-District50-Storage"] = storageMode;
+        http.Response.Headers["X-District50-Embeddings"] = onnxEmbeddingsActive ? "nomic-onnx-int8" : "deterministic-mock";
+        http.Response.Headers["X-District50-Planner"] = string.Equals(aiProvider, "SelfHosted", StringComparison.OrdinalIgnoreCase)
+            ? $"gemma-4-self-hosted ({aiModelId})"
+            : "deterministic-mock";
         return Results.Ok(snapshot);
     }
     finally
@@ -279,7 +383,7 @@ app.MapGet("/api/shards/{shardId}/demo-resident", (string shardId, FoundingNeigh
     return Results.Ok(seeder.DemoResident);
 });
 
-app.MapGet("/api/shards/{shardId}/tempo", (string shardId, District50.Grains.Grains.NeighborhoodOptions options) =>
+app.MapGet("/api/shards/{shardId}/tempo", (string shardId, NeighborhoodOptions options) =>
     Results.Ok(new TempoInfoDto(
         shardId,
         options.TempoPreset,
@@ -292,16 +396,27 @@ if (enableDevPlaytestControls)
     app.MapPost("/api/dev/shards/{shardId}/residents/{residentId}/run-turn", async (
         string shardId,
         string residentId,
+        ClaimsPrincipal user,
+        IGrainFactory grains,
         LiveNeighborhoodCoordinator coordinator,
         CancellationToken ct) =>
-        Results.Ok(await coordinator.ExecuteAutonomousAgentTurnAsync(shardId, residentId, consumeCp: true, ct)));
+    {
+        var snap = await grains.GetGrain<IResidentAgentGrain>(residentId).GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
+        return Results.Ok(await coordinator.ExecuteAutonomousAgentTurnAsync(shardId, residentId, consumeCp: true, ct));
+    }).RequireAuthorization();
 
     app.MapPost("/api/dev/shards/{shardId}/advance-ticks", async (
         string shardId,
         int? ticks,
         LiveNeighborhoodCoordinator coordinator,
         CancellationToken ct) =>
-        Results.Ok(await coordinator.AdvanceWorldTicksAsync(shardId, ticks ?? 4, ct)));
+        Results.Ok(await coordinator.AdvanceWorldTicksAsync(shardId, ticks ?? 4, ct)))
+        .RequireAuthorization();
 }
 
 // ── 3-Minute Behavioral Onboarding & Seat Claim (FR-01, NFR-01) ─────────────────────────────
@@ -312,6 +427,7 @@ app.MapPost("/api/shards/{shardId}/onboard", async (
     IGrainFactory grains,
     IHubContext<NeighborhoodHub> hubContext,
     IOutputCacheStore cacheStore,
+    District50AuthService jwt,
     CancellationToken ct) =>
 {
     var sw = Stopwatch.StartNew();
@@ -322,10 +438,8 @@ app.MapPost("/api/shards/{shardId}/onboard", async (
             return Results.BadRequest(CommandResult.Fail("INVALID_ONBOARDING", "UserId and DisplayName are required."));
         }
 
-        // Raw behavioral interview answers (SocialCadence, ConflictTolerance, MaxNoiseTolerance, MinGreenRatio)
-        // are vectorized strictly into server-only private_match_vec during initialization and immediately discarded (FR-01).
         var ephemeralBehavioralSeed = string.Create(
-            System.Globalization.CultureInfo.InvariantCulture,
+            CultureInfo.InvariantCulture,
             $"social:{request.SocialCadence:F2};conflict:{request.ConflictTolerance:F2};noise:{request.MaxNoiseTolerance};green:{request.MinGreenRatio:F2}");
 
         var waitlist = grains.GetGrain<IWaitlistGrain>(shardId);
@@ -338,13 +452,17 @@ app.MapPost("/api/shards/{shardId}/onboard", async (
             request.PriorityTier,
             ephemeralBehavioralSeed);
 
+        AuthSessionResponseDto? session = null;
         if (admission.SeatGranted && admission.AssignedResidentId is not null)
         {
+            var resident = grains.GetGrain<IResidentAgentGrain>(admission.AssignedResidentId);
             if (!string.IsNullOrWhiteSpace(request.StandingOrder))
             {
-                var resident = grains.GetGrain<IResidentAgentGrain>(admission.AssignedResidentId);
                 await resident.SubmitHumanDirectiveAsync(request.StandingOrder, DirectiveKind.StandingOrder);
             }
+
+            var snap = await resident.GetSnapshotAsync();
+            session = jwt.IssueToken(snap.UserId, snap.ResidentId, snap.ShardId, snap.DisplayName);
 
             var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
             var updatedMap = await neighborhood.GetMapSnapshotAsync();
@@ -352,7 +470,15 @@ app.MapPost("/api/shards/{shardId}/onboard", async (
             await hubContext.Clients.Group($"shard:{shardId}").SendAsync("MapUpdated", updatedMap, ct);
         }
 
-        return Results.Ok(admission);
+        return Results.Ok(new
+        {
+            admission.SeatGranted,
+            admission.AssignedResidentId,
+            admission.WaitlistPosition,
+            admission.Message,
+            accessToken = session?.AccessToken,
+            expiresAt = session?.ExpiresAt
+        });
     }
     finally
     {
@@ -360,15 +486,16 @@ app.MapPost("/api/shards/{shardId}/onboard", async (
     }
 });
 
-// ── Resident Fast-Path Endpoints (NFR-01, FR-07) ────────────────────────────────────────────
+// ── Authenticated Resident Fast-Path Endpoints (P0 JWT Auth, NFR-01, FR-07) ─────────────────
 
-app.MapGet("/api/residents/{residentId}", async (string residentId, IGrainFactory grains) =>
+app.MapGet("/api/residents/{residentId}", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
 {
     var sw = Stopwatch.StartNew();
     try
     {
         var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
-        return Results.Ok(await resident.GetSnapshotAsync());
+        var snap = await resident.GetSnapshotAsync();
+        return IsOwner(user, snap) ? Results.Ok(snap) : Results.Forbid();
     }
     catch (InvalidOperationException)
     {
@@ -378,46 +505,94 @@ app.MapGet("/api/residents/{residentId}", async (string residentId, IGrainFactor
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.resident_snapshot"));
     }
-});
+}).RequireAuthorization();
 
-app.MapPost("/api/residents/{residentId}/checkin", async (string residentId, IGrainFactory grains) =>
+app.MapPost("/api/residents/{residentId}/checkin", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
 {
     var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
-    return Results.Ok(await resident.RecordHumanCheckinAsync());
-});
+    var snap = await resident.GetSnapshotAsync();
+    if (!IsOwner(user, snap))
+    {
+        return Results.Forbid();
+    }
 
-app.MapPost("/api/residents/{residentId}/directives", async (string residentId, DirectiveSubmissionBody body, IGrainFactory grains) =>
+    return Results.Ok(await resident.RecordHumanCheckinAsync());
+}).RequireAuthorization();
+
+app.MapPost("/api/residents/{residentId}/deliberate", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
 {
     var sw = Stopwatch.StartNew();
     try
     {
         var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
+        // Strict NFR-01 fast-path: non-blocking fire-and-forget enqueue (< 15 ms); never awaits LLM decoding!
+        var result = await resident.TriggerDeliberationAsync("HUMAN_REQUESTED_DELIBERATION");
+        return Results.Accepted(value: new
+        {
+            result.Succeeded,
+            result.ErrorCode,
+            result.Message,
+            enqueuedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+            planner = string.Equals(aiProvider, "SelfHosted", StringComparison.OrdinalIgnoreCase) ? aiModelId : "deterministic-mock"
+        });
+    }
+    finally
+    {
+        District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.trigger_deliberation"));
+    }
+}).RequireAuthorization();
+
+app.MapPost("/api/residents/{residentId}/directives", async (string residentId, DirectiveSubmissionBody body, ClaimsPrincipal user, IGrainFactory grains) =>
+{
+    var sw = Stopwatch.StartNew();
+    try
+    {
+        var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
         return Results.Ok(await resident.SubmitHumanDirectiveAsync(body.Text, DirectiveKind.DailySteering));
     }
     finally
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.submit_directive"));
     }
-});
+}).RequireAuthorization();
 
-app.MapGet("/api/residents/{residentId}/escalations", async (string residentId, IGrainFactory grains) =>
+app.MapGet("/api/residents/{residentId}/escalations", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
 {
     var sw = Stopwatch.StartNew();
     try
     {
         var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
         return Results.Ok(await resident.GetPendingEscalationsAsync());
     }
     finally
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.pending_escalations"));
     }
-});
+}).RequireAuthorization();
 
 app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve", async (
     string residentId,
     Guid escalationId,
     ResolveEscalationBody body,
+    ClaimsPrincipal user,
     IGrainFactory grains,
     LiveNeighborhoodCoordinator coordinator,
     CancellationToken ct) =>
@@ -426,6 +601,12 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
     try
     {
         var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
         var pending = await resident.GetPendingEscalationsAsync();
         var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
         var res = await resident.ResolveEscalationAsync(escalationId, body.Decision, body.ResolutionJson);
@@ -440,52 +621,113 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.resolve_escalation"));
     }
-});
+}).RequireAuthorization();
 
-// ── Stage 2 Landmark Human Chat & Basic Moderation (FR-09) ──────────────────────────────────
+// ── Stage 2 Landmark Human Chat & Basic Moderation (FR-09, Verified JWT Identity) ───────────
 
 app.MapGet("/api/shards/{shardId}/landmarks/{zoneId}/chat", async (
     string shardId,
     string zoneId,
-    string userId,
+    ClaimsPrincipal user,
     IGrainFactory grains,
     ChatModerationService moderation) =>
 {
+    var verifiedUserId = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verifiedUserId))
+    {
+        return Results.Unauthorized();
+    }
+
     var landmark = grains.GetGrain<ILandmarkGrain>(ShardKeys.LandmarkKey(shardId, zoneId));
-    var messages = await landmark.GetRecentChatMessagesAsync(userId, 50);
-    var visible = messages.Where(m => !moderation.IsMuted(userId, m.SenderUserId)).ToArray();
+    var messages = await landmark.GetRecentChatMessagesAsync(verifiedUserId, 50);
+    var visible = messages.Where(m => !moderation.IsMuted(verifiedUserId, m.SenderUserId)).ToArray();
     return Results.Ok(visible);
-});
+}).RequireAuthorization();
 
 app.MapPost("/api/shards/{shardId}/landmarks/{zoneId}/chat/report", (
     string shardId,
     string zoneId,
     ChatReportBody body,
+    ClaimsPrincipal user,
     ChatModerationService moderation) =>
 {
-    var report = moderation.SubmitReport(shardId, zoneId, body.MessageId, body.ReporterUserId, body.TargetUserId, body.Reason);
+    var verifiedUserId = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verifiedUserId))
+    {
+        return Results.Unauthorized();
+    }
+
+    var report = moderation.SubmitReport(shardId, zoneId, body.MessageId, verifiedUserId, body.TargetUserId, body.Reason);
     return Results.Ok(report);
-});
+}).RequireAuthorization();
 
-app.MapGet("/api/users/{userId}/mutes", (string userId, ChatModerationService moderation) =>
-    Results.Ok(moderation.GetMutedUsers(userId)));
-
-app.MapPost("/api/users/{userId}/mute/{targetUserId}", (string userId, string targetUserId, ChatModerationService moderation) =>
+app.MapGet("/api/users/{userId}/mutes", (string userId, ClaimsPrincipal user, ChatModerationService moderation) =>
 {
-    moderation.MuteUser(userId, targetUserId);
-    return Results.Ok(new { userId, muted = moderation.GetMutedUsers(userId) });
-});
+    var verified = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verified) || !string.Equals(verified, userId, StringComparison.Ordinal))
+    {
+        return Results.Forbid();
+    }
+
+    return Results.Ok(moderation.GetMutedUsers(verified));
+}).RequireAuthorization();
+
+app.MapPost("/api/users/{userId}/mute/{targetUserId}", (string userId, string targetUserId, ClaimsPrincipal user, ChatModerationService moderation) =>
+{
+    var verified = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verified) || !string.Equals(verified, userId, StringComparison.Ordinal))
+    {
+        return Results.Forbid();
+    }
+
+    moderation.MuteUser(verified, targetUserId);
+    return Results.Ok(new { userId = verified, muted = moderation.GetMutedUsers(verified) });
+}).RequireAuthorization();
 
 // ── Notification Inbox (FR-11: Day 10/14/19/21 & Waitlist 48h Invites) ──────────────────────
 
-app.MapGet("/api/users/{userId}/notifications", (string userId, IUserNotificationSink sink) =>
-    Results.Ok(sink.GetNotificationsForUser(userId, 30)));
+app.MapGet("/api/users/{userId}/notifications", (string userId, ClaimsPrincipal user, IUserNotificationSink sink) =>
+{
+    var verified = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verified) || !string.Equals(verified, userId, StringComparison.Ordinal))
+    {
+        return Results.Forbid();
+    }
 
-app.MapPost("/api/users/{userId}/notifications/{notificationId:guid}/read", (string userId, Guid notificationId, IUserNotificationSink sink) =>
-    sink.MarkRead(userId, notificationId) ? Results.Ok(new { read = true }) : Results.NotFound());
+    return Results.Ok(sink.GetNotificationsForUser(verified, 30));
+}).RequireAuthorization();
+
+app.MapPost("/api/users/{userId}/notifications/{notificationId:guid}/read", (string userId, Guid notificationId, ClaimsPrincipal user, IUserNotificationSink sink) =>
+{
+    var verified = District50AuthService.GetVerifiedUserId(user);
+    if (string.IsNullOrWhiteSpace(verified) || !string.Equals(verified, userId, StringComparison.Ordinal))
+    {
+        return Results.Forbid();
+    }
+
+    return sink.MarkRead(verified, notificationId) ? Results.Ok(new { read = true }) : Results.NotFound();
+}).RequireAuthorization();
 
 app.MapHub<NeighborhoodHub>("/hubs/neighborhood");
 
 await app.RunAsync();
+
+static bool IsOwner(ClaimsPrincipal user, ResidentSnapshotDto snapshot)
+{
+    var verifiedUserId = District50AuthService.GetVerifiedUserId(user);
+    return !string.IsNullOrWhiteSpace(verifiedUserId)
+           && string.Equals(verifiedUserId, snapshot.UserId, StringComparison.Ordinal);
+}
+
+static string ResolveRepoRelativePath(string configuredPath)
+{
+    if (Path.IsPathRooted(configuredPath) || File.Exists(configuredPath) || Directory.Exists(configuredPath))
+    {
+        return configuredPath;
+    }
+
+    var candidateFromBin = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", configuredPath));
+    return File.Exists(candidateFromBin) || Directory.Exists(candidateFromBin) ? candidateFromBin : configuredPath;
+}
 
 public partial class Program;

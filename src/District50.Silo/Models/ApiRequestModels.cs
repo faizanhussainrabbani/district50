@@ -7,3 +7,5 @@ public sealed record DirectiveSubmissionBody(string Text);
 public sealed record ResolveEscalationBody(EscalationStatus Decision, string? ResolutionJson = null);
 
 public sealed record ChatReportBody(Guid MessageId, string ReporterUserId, string TargetUserId, string Reason);
+
+public sealed record AuthSessionRequestBody(string ResidentId);

@@ -351,6 +351,21 @@ public sealed class Gemma4HttpPlanner : IAgentPlanner
             }
         }
 
+        // llama-server (Apple Silicon Metal / llama.cpp) also reports KV prefix reuse in timings.cache_n
+        if (cachedTokens == 0
+            && root.TryGetProperty("timings", out var timings)
+            && timings.ValueKind == JsonValueKind.Object
+            && timings.TryGetProperty("cache_n", out var cacheN)
+            && cacheN.TryGetInt64(out var cacheNVal)
+            && cacheNVal > 0)
+        {
+            cachedTokens = cacheNVal;
+            if (promptTokens < cachedTokens)
+            {
+                promptTokens += cachedTokens;
+            }
+        }
+
         return (content, promptTokens, cachedTokens, completionTokens);
     }
 }

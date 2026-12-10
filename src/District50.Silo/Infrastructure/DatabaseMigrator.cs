@@ -24,6 +24,7 @@ public static partial class DatabaseMigrator
         var upgrader = DeployChanges.To
             .PostgresqlDatabase(connectionString)
             .WithScriptsFromFileSystem(migrationsDirectory)
+            .WithVariablesDisabled()
             .WithTransactionPerScript()
             .LogToConsole()
             .Build();

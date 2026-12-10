@@ -193,6 +193,17 @@ export interface WaitlistAdmissionResult {
   assignedResidentId: string | null;
   waitlistPosition: number | null;
   message: string | null;
+  accessToken?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface AuthSessionResponse {
+  accessToken: string;
+  userId: string;
+  residentId: string;
+  shardId: string;
+  displayName: string;
+  expiresAt: string;
 }
 
 export interface DemoResidentInfo {
