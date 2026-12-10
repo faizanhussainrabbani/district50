@@ -120,8 +120,8 @@
         <button id="btn-zoom-reset" class="cam-btn" title="Fit Neighborhood" aria-label="Fit Neighborhood">⌖</button>
       </div>
 
-      <!-- Accurate Building-Matched, Colorblind-Friendly Map Legend -->
-      <aside class="map-legend" aria-label="Map Legend">
+      <!-- Accurate Building-Matched, Colorblind-Friendly Map Legend + World Setting / Lighting Controls -->
+      <aside class="map-legend" aria-label="Map Legend and World Style">
         <div class="legend-items">
           <span><i class="swatch timber" aria-hidden="true">▲</i>Timber</span>
           <span><i class="swatch cottage" aria-hidden="true">✿</i>Cottage</span>
@@ -129,6 +129,12 @@
           <span><i class="swatch neon" aria-hidden="true">◆</i>Retro Neon</span>
           <span><i class="swatch landmark" aria-hidden="true">★</i>Landmark</span>
           <span><i class="swatch vacant" aria-hidden="true">+</i>Vacant</span>
+        </div>
+        <div class="legend-divider" aria-hidden="true"></div>
+        <div class="map-style-controls" role="group" aria-label="Map Environment">
+          <button id="btn-setting-tabletop" class="style-chip active" title="Matte Tabletop Diorama">Tabletop</button>
+          <button id="btn-setting-coastal" class="style-chip" title="Sunlit Coastal Island with Waterfront Pier">Coastal</button>
+          <button id="btn-light-cycle" class="style-chip light-chip" title="Click to cycle Lighting: Auto Day/Twilight · Day · Dusk · Twilight">◐ Auto</button>
         </div>
       </aside>
 

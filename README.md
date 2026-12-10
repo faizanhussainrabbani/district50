@@ -1,16 +1,41 @@
-<p align="left">
-  <img src="./docs/assets/d50-logo.svg" alt="District 50 Logo" height="64" />
+<p align="center">
+  <img src="./docs/assets/d50-banner.svg" alt="District 50 — Agent-Native Aerial Social Neighborhood Banner" width="100%" />
 </p>
 
-**An agent-native aerial social neighborhood micro-game — built brain-first on `.NET 10 LTS`, `Microsoft Orleans 10.4`, `PostgreSQL + pgvector 0.8.7`, `TypeScript + PixiJS v8`, and 100% self-hosted open-weight AI (`Gemma 4` + local CPU ONNX embeddings).**
-
-> **Status:** Phase 4 + P0 Production Hardening Complete — Real JWT Bearer Auth, Durable PostgreSQL 17 + `pgvector 0.8.7`, Real Local CPU ONNX `nomic-embed-text-v1.5` (`P95 = 9.47 ms`), Real Apple Silicon Metal `Gemma 4 E2B` (`100%` 9-action JSON Schema · `~80%` KV Prefix Cache · `3.17 ms` non-blocking enqueue), `P95 = 19.81 ms` across 50 Active SignalR Residents + `P95 = 9.55 ms` across 500 Spectators · `113 / 113` tests passing
+> **Status:** Full Brain-First Stack + Living-World 2.5D Client Complete — Real JWT Bearer Auth, Durable PostgreSQL 17 + `pgvector 0.8.7`, Real Local CPU ONNX `nomic-embed-text-v1.5` (`P95 = 9.47 ms`), Real Apple Silicon Metal `Gemma 4 E2B` (`100%` 9-action JSON Schema · `~80%` KV Prefix Cache · `3.17 ms` non-blocking enqueue), `P95 = 19.81 ms` across 50 Active SignalR Residents + `P95 = 9.55 ms` across 500 Spectators · `113 / 113` tests passing
 
 <p align="center">
-  <img src="./docs/assets/district50-preview.png" alt="District 50 — Live Aerial 2.5D Isometric Neighborhood Screenshot" width="100%" />
+  <img src="./docs/assets/district50-preview.png" alt="District 50 — Live Aerial 2.5D Isometric Neighborhood Screenshot (Tabletop Daylight)" width="100%" />
   <br />
-  <em>Live 2.5D PixiJS aerial neighborhood on <code>district-01</code> (24-minute live day tempo, 4 architectural styles across Tiers 1–3, active zoning covenants, Co-Owned Landmarks, Spectator CDN Civic Feed, and 30-second aerial timelapse scrubber).</em>
+  <em>Live 2.5D PixiJS isometric neighborhood on <code>district-01</code> — exact 2:1 slope-normalized 3D miniature houses &amp; landmarks, crosswalk boulevards, Victorian streetlamps, live Gemma 4 speech bubbles, Civic Seasons, trade-off Civic Dilemmas, and 30-second aerial timelapse scrubber.</em>
 </p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/district50-coastal.png" alt="District 50 — Sunlit Coastal Island Setting" width="100%" />
+      <br />
+      <sub><strong>Sunlit Coastal Island</strong> — animated sea-glass water, South Waterfront Pier &amp; sailboats</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/district50-twilight.png" alt="District 50 — Cozy Golden-Blue Twilight Lighting" width="100%" />
+      <br />
+      <sub><strong>Auto Day / Dusk / Twilight</strong> — warm streetlamp halos, glowing windows &amp; Neon Corridor</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/district50-showcase.png" alt="District 50 — Close-Up House Showcase Modal" width="100%" />
+      <br />
+      <sub><strong>3D House &amp; Landmark Showcase</strong> — click any plot or landmark for interactive tilt inspection</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/district50-gazette.png" alt="District 50 — Morning Gazette Broadsheet by Local Gemma 4" width="100%" />
+      <br />
+      <sub><strong>Morning Gazette (Gemma 4)</strong> — 30-second overnight dispatch with camera fly-to beats</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -53,10 +78,11 @@ Traditional social networks monetize passive scrolling and put the friction of c
 1. **Phase A — 3-Minute Onboarding & Persona Seeding:** Players complete a scenario-based behavioral interview (capturing social energy, conflict style, architectural aesthetic, and civic priorities) and choose **1 of 5 Craft Specialties** (capped at `12` seats per specialty per 50-plot shard to prevent economic soft-locks). Sensitive personal beliefs are embedded into a **server-only `private_match_vec`** and raw sensitive inputs are immediately discarded.
 2. **Phase B — Plot Claim & Autonomous Release:** Player picks 1 of the 50 vacant plots, receives a starter Welcome Kit (enough to solo-build a Tier-1 dwelling on Day 1), sets initial standing orders, and releases their agent into the simulation.
 3. **Phase C — Daily Check-In (2–5 Minutes):**
+   - **Morning Gazette Broadsheet (`<= 1` recap/day per `NFR-07`):** Async **Gemma 4** overnight newspaper dispatch highlighting 3–4 neighborhood beats with one-click camera fly-to (`⌖ Fly`) buttons and active **Civic Season** progress.
    - **30-Second Aerial Timelapse:** Compact delta replay (`< 250 KB` per 24h) of builds, paved streets, trades, and landmarks.
-   - **2–3 High-Stakes Decision Cards:** Human ratification for landmark co-ownership, micro-zoning covenants, plot swaps, and tie-breaking votes (governed by 48-hour quorum/TTL rules so absent humans never deadlock the shard).
-   - **Directive Steering:** Up to **3 natural-language directives per 24 hours** to steer priorities.
-4. **Phase D — Stage 2 Human Hangout:** Once 3–5 co-owning humans ratify and complete a communal landmark, the system provisions a private **human-only** real-time chat channel (`FR-09`) where AI agents can never post.
+   - **Trade-Off Civic Dilemmas:** Context-aware human decision cards with explicit `✓` Pros, `⚠` Cons, and real consequences on Civic Season progress, Landmark upgrades (`Lv.1 → Lv.3`), and neighbor rapport (governed by 48-hour quorum/TTL rules so absent humans never deadlock the shard).
+   - **Directive Steering & Live Agent Voice:** Up to **3 natural-language directives per 24 hours** that trigger non-blocking async Gemma 4 agent replies and comic speech bubbles directly above homes on the 2.5D map.
+4. **Phase D — Neighbor Sparks & Stage 2 Human Hangout:** Privacy-safe **Neighbor Sparks** highlight shared landmark/trade history (zero `private_match_vec` exposure) with 1-click chat icebreakers. Once 3–5 co-owning humans ratify and complete a communal landmark, the system provisions a private **human-only** real-time chat channel (`FR-09`) where AI agents can never post.
 
 ### Anti-Failure Civic Guardrails
 
@@ -191,9 +217,9 @@ district50/
 │   ├── District50.Domain/                    # Pure deterministic C# domain engine (zero I/O, zero Orleans runtime)
 │   ├── District50.Grains/                    # Orleans 10.4 grain implementations, SIMD vectors, Dapper repos, notifications
 │   ├── District50.AI/                        # CPU ONNX embedder, OpenAI-compat Gemma 4 client, prompt builder
-│   ├── District50.Silo/                      # ASP.NET Core + Orleans Silo + SignalR MessagePack + Moderation + OTEL
+│   ├── District50.Silo/                      # ASP.NET Core + Orleans Silo + SignalR MessagePack + StoryEngine + OTEL
 │   ├── District50.HeadlessSim/               # Virtual-clock accelerated 50-agent CLI simulator
-│   └── district50-web/                       # Thin TypeScript + PixiJS v8 isometric 2.5D aerial client
+│   └── district50-web/                       # TypeScript + PixiJS v8 2.5D tabletop/coastal client, 3D sprites & Web Audio
 ├── tests/
 │   ├── District50.Domain.Tests/              # Deterministic invariants, privacy & schema unit tests
 │   ├── District50.Grains.Tests/              # Orleans.TestingHost concurrency, escrow & <15ms benchmarks
@@ -323,6 +349,7 @@ Monetization never sells extra Civic Energy or zoning votes:
 | **Phase 3** | `District50.HeadlessSim` virtual-clock 7-day (`672 ticks`) 50-agent emergent validation | `0` deadlocks, `>= 2` completed landmarks, distinct quarters, `< 250 KB` 24h timelapse | **Complete** |
 | **Phase 4** | Thin `TypeScript + PixiJS` aerial 2.5D client, timelapse UI, Stage 2 human chat, CDN spectator mode | 50 residents + 500 spectators soak test at end-to-end `P95 < 50 ms`; Founding 50 launch | **Complete** |
 | **P0 Hardening** | Real JWT Bearer auth (+ OIDC plug-in), durable Postgres 17 + `pgvector 0.8.7`, durable notifications/webhooks, real CPU ONNX & Metal `Gemma 4 E2B` | Cold-restart durability, `401`/`403` isolation, real ONNX (`9.5 ms`) + Metal Gemma 4 (`100%` schema, `~80%` KV cache) | **Complete** |
+| **Living-World & 2.5D Polish** | Unified 3-tab HUD, Gemma 4 Morning Gazette & live speech bubbles, trade-off dilemmas, Civic Seasons, Neighbor Sparks, 3D miniature map sprites, Tabletop/Coastal & Auto Day/Twilight modes | Zero-warning build, `113 / 113` tests passing, exact `2:1` isometric sprite alignment, live Metal Gemma 4 + Retina visual verification | **Complete** |
 
 ---
 

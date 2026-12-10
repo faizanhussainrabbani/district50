@@ -1210,14 +1210,64 @@ body,
   left: 66px;
   bottom: 94px;
   z-index: 14;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
   background: var(--surface);
   backdrop-filter: blur(10px);
   border: 1px solid var(--border);
   border-radius: 11px;
-  padding: 8px 12px;
+  padding: 6px 10px 6px 12px;
   font-size: 12px;
   font-weight: 500;
   box-shadow: 0 4px 16px rgba(26, 33, 28, 0.08);
+}
+
+.legend-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border-strong);
+}
+
+.map-style-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.style-chip {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-body);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.style-chip:hover {
+  background: var(--surface-muted);
+  color: var(--ink);
+}
+
+.style-chip.active {
+  background: var(--ink);
+  color: #fcfaf4;
+}
+
+.style-chip.light-chip {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--ink);
+  margin-left: 2px;
+}
+
+.style-chip.light-chip:hover {
+  border-color: var(--accent);
 }
 
 .legend-items {

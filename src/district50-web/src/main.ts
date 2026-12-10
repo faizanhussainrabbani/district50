@@ -1,6 +1,6 @@
 import './styles.css';
 import { District50Client } from './api';
-import { IsometricMapRenderer, SelectionEvent, formatLandmarkTitle } from './iso/IsometricMapRenderer';
+import { IsometricMapRenderer, LightMode, MapSetting, SelectionEvent, formatLandmarkTitle } from './iso/IsometricMapRenderer';
 import { sound } from './sound';
 import {
   AestheticTag,
@@ -1770,6 +1770,57 @@ function bindUiEvents(): void {
     el('btn-toggle-covenants').classList.toggle('active', state.showCovenants);
     sound.playTap();
   });
+
+  // World environment setting (Tabletop vs. Coastal) & Auto Day/Dusk/Twilight cycle
+  const updateMapStyleButtons = () => {
+    const setting = renderer.getMapSetting();
+    const light = renderer.getLightMode();
+    el('btn-setting-tabletop').classList.toggle('active', setting === 'tabletop');
+    el('btn-setting-coastal').classList.toggle('active', setting === 'coastal');
+    const lightLabels: Record<LightMode, string> = {
+      auto: '◐ Auto',
+      day: '☀ Day',
+      dusk: '🌇 Dusk',
+      twilight: '☾ Twilight',
+    };
+    el('btn-light-cycle').textContent = lightLabels[light];
+  };
+
+  el('btn-setting-tabletop').addEventListener('click', () => {
+    renderer.setMapSetting('tabletop');
+    window.localStorage.setItem('d50_map_setting', 'tabletop');
+    sound.playTap();
+    updateMapStyleButtons();
+  });
+
+  el('btn-setting-coastal').addEventListener('click', () => {
+    renderer.setMapSetting('coastal');
+    window.localStorage.setItem('d50_map_setting', 'coastal');
+    sound.playTap();
+    updateMapStyleButtons();
+  });
+
+  el('btn-light-cycle').addEventListener('click', () => {
+    const order: LightMode[] = ['auto', 'day', 'dusk', 'twilight'];
+    const cur = renderer.getLightMode();
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    renderer.setLightMode(next);
+    window.localStorage.setItem('d50_light_mode', next);
+    sound.playTap();
+    updateMapStyleButtons();
+  });
+
+  // Restore saved or URL-specified environment & lighting preference
+  const initParams = new URLSearchParams(window.location.search);
+  const reqSetting = (initParams.get('setting') ?? window.localStorage.getItem('d50_map_setting')) as MapSetting | null;
+  if (reqSetting === 'coastal' || reqSetting === 'tabletop') {
+    renderer.setMapSetting(reqSetting);
+  }
+  const reqLight = (initParams.get('light') ?? window.localStorage.getItem('d50_light_mode')) as LightMode | null;
+  if (reqLight === 'auto' || reqLight === 'day' || reqLight === 'dusk' || reqLight === 'twilight') {
+    renderer.setLightMode(reqLight);
+  }
+  updateMapStyleButtons();
 
   // Morning Gazette & House Showcase modal controls
   el('btn-open-gazette').addEventListener('click', () => void openMorningGazette());

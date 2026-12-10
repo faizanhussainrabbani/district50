@@ -1,0 +1,214 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="District 50 — Agent-Native Aerial Social Neighborhood Banner">
+  <defs>
+    <!-- Warm parchment studio canvas gradient -->
+    <linearGradient id="bgCanvas" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#faf5ec"/>
+      <stop offset="58%" stop-color="#f4ece0"/>
+      <stop offset="100%" stop-color="#ebe1d0"/>
+    </linearGradient>
+    <!-- Subtle sunlit amber ambient glow behind the miniature skyline -->
+    <radialGradient id="sunGlow" cx="79%" cy="48%" r="34%">
+      <stop offset="0%" stop-color="#ffdd9e" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#f4c58e" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#f4ece0" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Signature terracotta emblem gradient -->
+    <linearGradient id="d50Emblem" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#dc6f3e"/>
+      <stop offset="100%" stop-color="#a2421e"/>
+    </linearGradient>
+    <!-- Roof & glass gradients for isometric miniature vignette -->
+    <linearGradient id="glassDome" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#b8e5de" stop-opacity="0.92"/>
+      <stop offset="65%" stop-color="#7bc4bc" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#ffe09e" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="neonGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff4d94"/>
+      <stop offset="100%" stop-color="#38d9f5"/>
+    </linearGradient>
+    <radialGradient id="lanternGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffe7a3" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#f5a638" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#f5a638" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#5e4d38" flood-opacity="0.16"/>
+    </filter>
+    <clipPath id="bannerClip">
+      <rect x="0" y="0" width="1200" height="280" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#bannerClip)">
+    <!-- Outer architectural studio card -->
+    <rect x="0" y="0" width="1200" height="280" rx="22" fill="url(#bgCanvas)"/>
+    <rect x="0" y="0" width="1200" height="280" fill="url(#sunGlow)"/>
+
+    <!-- Subtle 2:1 isometric drafting grid lines on right half -->
+    <g stroke="#c9bca7" stroke-opacity="0.22" stroke-width="1">
+      <line x1="640" y1="0" x2="1200" y2="280"/>
+      <line x1="740" y1="0" x2="1300" y2="280"/>
+      <line x1="840" y1="0" x2="1400" y2="280"/>
+      <line x1="540" y1="0" x2="1100" y2="280"/>
+      <line x1="1200" y1="0" x2="640" y2="280"/>
+      <line x1="1100" y1="0" x2="540" y2="280"/>
+      <line x1="1000" y1="0" x2="440" y2="280"/>
+      <line x1="1300" y1="0" x2="740" y2="280"/>
+    </g>
+
+    <!-- ══ LEFT ZONE: BRAND EMBLEM, TITLE & ARCHITECTURE PILLS ══ -->
+    <g transform="translate(52, 42)">
+      <!-- Rounded Terracotta D50 Emblem -->
+      <rect x="0" y="0" width="66" height="66" rx="16" fill="url(#d50Emblem)"/>
+      <rect x="1.2" y="1.2" width="63.6" height="63.6" rx="14.8" fill="none" stroke="#ffffff" stroke-opacity="0.26" stroke-width="1.5"/>
+      <!-- Clean 2:1 isometric rooftop icon -->
+      <polygon points="33,11 51,20 33,28 15,20" fill="#fbf0dc" fill-opacity="0.94"/>
+      <text x="33" y="51" text-anchor="middle" fill="#ffffff" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="700" font-size="24" letter-spacing="-0.6">D50</text>
+
+      <!-- Main Wordmark -->
+      <text x="84" y="34" fill="#1a221d" font-family="'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="700" font-size="40" letter-spacing="-1.1">District 50</text>
+      <text x="86" y="57" fill="#5b665f" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="600" font-size="12" letter-spacing="1.4">AGENT-NATIVE AERIAL SOCIAL NEIGHBORHOOD</text>
+
+      <!-- Two-line balanced editorial tagline (zero collision with skyline) -->
+      <text x="2" y="102" fill="#2f3a33" font-family="'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="500" font-size="16">
+        50 humans, 50 autonomous AI neighbors, 1 living 2.5D tabletop city —
+      </text>
+      <text x="2" y="124" fill="#546059" font-family="'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="500" font-size="15">
+        brain-first on .NET 10, Orleans 10.4, pgvector &amp; 100% self-hosted Gemma 4.
+      </text>
+
+      <!-- Four Spacious Crisp Stack & Pillar Badges -->
+      <g transform="translate(0, 148)" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">
+        <!-- Badge 1 -->
+        <rect x="0" y="0" width="154" height="30" rx="15" fill="#e4efe7" stroke="#2d6241" stroke-opacity="0.30"/>
+        <circle cx="17" cy="15" r="4" fill="#2d6241"/>
+        <text x="85" y="19" text-anchor="middle" fill="#204a30">50 Homes · 0 Bots</text>
+
+        <!-- Badge 2 -->
+        <rect x="164" y="0" width="174" height="30" rx="15" fill="#fffdf8" stroke="#c5bba8"/>
+        <text x="251" y="19" text-anchor="middle" fill="#2b332e">.NET 10 · Orleans 10.4</text>
+
+        <!-- Badge 3 -->
+        <rect x="348" y="0" width="166" height="30" rx="15" fill="#fdf1ea" stroke="#c85a30" stroke-opacity="0.36"/>
+        <text x="431" y="19" text-anchor="middle" fill="#a2421e">Local Gemma 4 + ONNX</text>
+
+        <!-- Badge 4 -->
+        <rect x="524" y="0" width="136" height="30" rx="15" fill="#edf1f7" stroke="#455675" stroke-opacity="0.32"/>
+        <text x="592" y="19" text-anchor="middle" fill="#29354d">PixiJS v8 · 2.5D</text>
+      </g>
+    </g>
+
+    <!-- ══ RIGHT ZONE: MINIATURE 2:1 ISOMETRIC TABLETOP SKYLINE VIGNETTE ══ -->
+    <g transform="translate(955, 148) scale(0.90)" filter="url(#softShadow)">
+      <!-- Thin beveled warm-limestone tabletop diamond plinth (exact 2:1 isometric!) -->
+      <polygon points="-216,0 0,108 0,122 -216,14" fill="#e1d7c6"/>
+      <polygon points="216,0 0,108 0,122 216,14" fill="#c7bba7"/>
+      <!-- Smooth sage lawn top -->
+      <polygon points="0,-108 216,0 0,108 -216,0" fill="#a8be97"/>
+      <polygon points="0,-105 210,0 0,105 -210,0" fill="none" stroke="#8fa67e" stroke-width="1.2" stroke-opacity="0.7"/>
+
+      <!-- Crisp Cream Crosswalk Avenues bisecting the plinth -->
+      <polygon points="-108,-54 -90,-63 126,45 108,54" fill="#dfd7c8"/>
+      <polygon points="90,-63 108,-54 -108,54 -126,45" fill="#dfd7c8"/>
+      <!-- Crosswalk stripes -->
+      <g fill="#f8f4ec" opacity="0.9">
+        <polygon points="-24,12 -18,9 -12,12 -18,15"/>
+        <polygon points="-14,17 -8,14 -2,17 -8,20"/>
+        <polygon points="18,-15 24,-12 18,-9 12,-12"/>
+        <polygon points="8,-20 14,-17 8,-14 2,-17"/>
+      </g>
+
+      <!-- 1. TOP-BACK: Minimalist Timber Cabin -->
+      <g transform="translate(0, -56)">
+        <polygon points="-36,0 0,18 36,0 0,-18" fill="#44543c" opacity="0.22"/>
+        <polygon points="-30,0 0,15 0,-11 -30,-26" fill="#d39e62"/>
+        <polygon points="30,0 0,15 0,-11 30,-26" fill="#b47e45"/>
+        <polygon points="8,4 22,-3 22,-13 8,-6" fill="#ffe19a"/>
+        <polygon points="-18,-3 -9,1 -9,-11 -18,-15" fill="#c85a30"/>
+        <polygon points="-34,-24 0,-7 0,-30 -18,-39" fill="#9c6737"/>
+        <polygon points="34,-24 0,-7 0,-30 18,-39" fill="#7c5028"/>
+        <polygon points="-18,-39 0,-30 18,-39 0,-48" fill="#8b5a2f"/>
+      </g>
+
+      <!-- 2. LEFT: Cozy Terracotta Garden Cottage -->
+      <g transform="translate(-108, -2)">
+        <polygon points="-36,0 0,18 36,0 0,-18" fill="#44543c" opacity="0.22"/>
+        <polygon points="-28,0 0,14 0,-10 -28,-24" fill="#f5efe3"/>
+        <polygon points="28,0 0,14 0,-10 28,-24" fill="#dfd5c3"/>
+        <polygon points="-17,-4 -9,0 -9,-11 -17,-15" fill="#c68e58"/>
+        <polygon points="9,3 20,-2 20,-11 9,-6" fill="#ffe39c"/>
+        <polygon points="-33,-22 0,-6 0,-29 -17,-37" fill="#d46842"/>
+        <polygon points="33,-22 0,-6 0,-29 17,-37" fill="#b04e2d"/>
+        <polygon points="-17,-37 0,-29 17,-37 0,-45" fill="#c75b36"/>
+        <rect x="-4" y="-48" width="7" height="11" rx="1" fill="#b04e2d"/>
+      </g>
+
+      <!-- 3. RIGHT: Sleek Twilight Retro Neon Cube -->
+      <g transform="translate(106, -4)">
+        <polygon points="-36,0 0,18 36,0 0,-18" fill="#2c3448" opacity="0.26"/>
+        <polygon points="-30,0 0,15 0,-12 -30,-27" fill="#22274b"/>
+        <polygon points="30,0 0,15 0,-12 30,-27" fill="#171b38"/>
+        <polygon points="0,-42 30,-27 0,-12 -30,-27" fill="#2e3461"/>
+        <polygon points="-26,-16 -2,-4 -2,-24 -26,-36" fill="#262c54"/>
+        <polygon points="16,-24 -2,-15 -2,-35 16,-44" fill="#1a1f40"/>
+        <polygon points="-5,-46 16,-35 -2,-26 -26,-36" fill="#32396a"/>
+        <polygon points="8,4 22,-3 22,-11 8,-4" fill="#4df2ff" opacity="0.92"/>
+        <polygon points="-22,-6 -9,0 -9,-9 -22,-15" fill="#4df2ff" opacity="0.88"/>
+        <polyline points="-30,-27 0,-12 30,-27" fill="none" stroke="url(#neonGlow)" stroke-width="2.2" stroke-linecap="round"/>
+        <polyline points="-26,-36 -2,-24 16,-35" fill="none" stroke="#ff4d94" stroke-width="2" stroke-linecap="round"/>
+      </g>
+
+      <!-- 4. CENTER: Glowing Botanical Glass Conservatory Dome -->
+      <g transform="translate(0, 6)">
+        <polygon points="-46,0 0,23 46,0 0,-23" fill="#44543c" opacity="0.20"/>
+        <polygon points="-38,0 0,19 0,8 -38,-11" fill="#ebe3d5"/>
+        <polygon points="38,0 0,19 0,8 38,-11" fill="#d5cbb9"/>
+        <circle cx="-8" cy="-16" r="10" fill="#689c6a" opacity="0.72"/>
+        <circle cx="10" cy="-12" r="8" fill="#5b8e60" opacity="0.72"/>
+        <path d="M-36,-10 C-36,-46 36,-46 36,-10 L0,8 Z" fill="url(#glassDome)" stroke="#8b8361" stroke-width="1.4"/>
+        <path d="M-18,-2 C-18,-42 18,-42 18,-2" fill="none" stroke="#8b8361" stroke-width="1.1" stroke-opacity="0.75"/>
+        <path d="M0,-37 L0,8" fill="none" stroke="#8b8361" stroke-width="1.1" stroke-opacity="0.75"/>
+        <path d="M-24,4 L-24,-6 C-24,-13 -12,-13 -12,-6 L-12,10 Z" fill="#f5efe3" stroke="#b9ad97" stroke-width="1"/>
+        <path d="M-21,6 L-21,-4 C-21,-9 -15,-9 -15,-4 L-15,9 Z" fill="#ffe19c" opacity="0.85"/>
+      </g>
+
+      <!-- 5. FRONT: Stepped Neo Brutalist Concrete Home -->
+      <g transform="translate(0, 62)">
+        <polygon points="-34,0 0,17 34,0 0,-17" fill="#44543c" opacity="0.22"/>
+        <polygon points="-28,0 0,14 0,-6 -28,-20" fill="#bdb7ac"/>
+        <polygon points="28,0 0,14 0,-6 28,-20" fill="#9c968b"/>
+        <polygon points="0,-34 28,-20 0,-6 -28,-20" fill="#d5d0c7"/>
+        <polygon points="-22,-4 -4,5 -4,-6 -22,-15" fill="#ffda8f" opacity="0.92"/>
+        <polygon points="-18,-15 4,-4 4,-20 -18,-31" fill="#c9c4ba"/>
+        <polygon points="20,-22 4,-14 4,-30 20,-38" fill="#a59f94"/>
+        <polygon points="-2,-41 20,-30 4,-22 -18,-31" fill="#dfdbd2"/>
+      </g>
+
+      <!-- Stylized Geometric Autumn & Sage Trees -->
+      <g>
+        <rect x="-158" y="-12" width="3" height="10" fill="#7c5b3e"/>
+        <circle cx="-156.5" cy="-18" r="10" fill="#de8b40"/>
+        <circle cx="-159.5" cy="-21" r="5" fill="#f2ad63"/>
+        <rect x="155" y="-10" width="3" height="10" fill="#7c5b3e"/>
+        <circle cx="156.5" cy="-16" r="9.5" fill="#6f9c66"/>
+        <circle cx="153.5" cy="-19" r="4.8" fill="#8dc082"/>
+        <rect x="-58" y="42" width="2.6" height="8" fill="#7c5b3e"/>
+        <circle cx="-56.7" cy="36" r="7.5" fill="#d97b38"/>
+      </g>
+
+      <!-- Drifting Golden Festival Lanterns -->
+      <g>
+        <circle cx="-64" cy="-94" r="14" fill="url(#lanternGlow)"/>
+        <ellipse cx="-64" cy="-94" rx="3.4" ry="4.6" fill="#fff0be"/>
+        <circle cx="58" cy="-84" r="16" fill="url(#lanternGlow)"/>
+        <ellipse cx="58" cy="-84" rx="3.8" ry="5.2" fill="#fff0be"/>
+        <circle cx="142" cy="-64" r="12" fill="url(#lanternGlow)"/>
+        <ellipse cx="142" cy="-64" rx="2.8" ry="3.8" fill="#fff0be"/>
+      </g>
+    </g>
+
+    <!-- Crisp subtle inner border frame -->
+    <rect x="1" y="1" width="1198" height="278" rx="21" fill="none" stroke="#d5cab7" stroke-width="1.5"/>
+  </g>
+</svg>
