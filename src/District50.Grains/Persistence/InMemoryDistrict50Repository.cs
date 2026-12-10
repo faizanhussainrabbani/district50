@@ -246,11 +246,14 @@ internal sealed class InMemoryDistrict50Repository : IDistrict50Repository
 
     public Task AppendWorldEventAsync(string shardId, long tickNumber, string eventType, string? actorId, string deltaJson, CancellationToken ct = default)
     {
+        var effectiveTick = _neighborhoods.TryGetValue(shardId, out var nb) && tickNumber > nb.CurrentTick + 1000
+            ? nb.CurrentTick
+            : tickNumber;
         var seq = Interlocked.Increment(ref _eventSeq);
         var list = _events.GetOrAdd(shardId, _ => []);
         lock (list)
         {
-            list.Add(new TimelapseDeltaDto(seq, tickNumber, eventType, actorId, deltaJson, DateTimeOffset.UtcNow));
+            list.Add(new TimelapseDeltaDto(seq, effectiveTick, eventType, actorId, deltaJson, DateTimeOffset.UtcNow));
         }
 
         return Task.CompletedTask;

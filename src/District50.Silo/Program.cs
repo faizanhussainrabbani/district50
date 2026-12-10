@@ -326,6 +326,15 @@ app.MapGet("/api/shards/{shardId}/timelapse", async (string shardId, long? fromT
         var end = toTick ?? map.CurrentTick;
         var start = fromTick ?? Math.Max(0, end - ShardKeys.TicksPerDay);
         var timelapse = await neighborhood.GetTimelapseAsync(start, end);
+        if (!fromTick.HasValue && timelapse.Deltas.Count == 0 && start > 0)
+        {
+            var recent = await neighborhood.GetTimelapseAsync(0, end);
+            if (recent.Deltas.Count > 0)
+            {
+                var tail = recent.Deltas.TakeLast(60).ToArray();
+                timelapse = recent with { FromTick = tail[0].TickNumber, Deltas = tail };
+            }
+        }
         http.Response.Headers.CacheControl = "public, max-age=10";
         return Results.Ok(timelapse);
     }
@@ -372,6 +381,38 @@ app.MapGet("/api/shards/{shardId}/waitlist", async (string shardId, IGrainFactor
     http.Response.Headers.CacheControl = "public, max-age=3";
     return Results.Ok(new { shardId, queuedCount = count });
 });
+
+app.MapGet("/api/shards/{shardId}/directory", async (string shardId, IGrainFactory grains, HttpContext http) =>
+{
+    var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+    var snapshot = await neighborhood.GetMapSnapshotAsync();
+    var claimedPlots = snapshot.Plots.Where(p => p.OwnerResidentId is not null).ToArray();
+
+    var tasks = claimedPlots.Select(async plot =>
+    {
+        try
+        {
+            var res = await grains.GetGrain<IResidentAgentGrain>(plot.OwnerResidentId!).GetSnapshotAsync();
+            return new
+            {
+                res.ResidentId,
+                res.UserId,
+                res.DisplayName,
+                PlotId = plot.PlotId,
+                res.Specialty,
+                res.Aesthetic
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    });
+
+    var entries = (await Task.WhenAll(tasks)).Where(e => e is not null).ToArray();
+    http.Response.Headers.CacheControl = "public, max-age=5";
+    return Results.Ok(entries);
+}).CacheOutput("SpectatorSnapshot");
 
 app.MapGet("/api/shards/{shardId}/demo-resident", (string shardId, FoundingNeighborhoodSeeder seeder) =>
 {

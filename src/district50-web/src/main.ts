@@ -1,6 +1,6 @@
 import './styles.css';
 import { District50Client } from './api';
-import { IsometricMapRenderer, SelectionEvent, formatEnum, shortLandmarkName } from './iso/IsometricMapRenderer';
+import { IsometricMapRenderer, SelectionEvent, formatLandmarkTitle } from './iso/IsometricMapRenderer';
 import {
   AestheticTag,
   CraftSpecialty,
@@ -9,14 +9,19 @@ import {
   LandmarkSnapshot,
   MapSnapshot,
   PlotSnapshot,
+  ResidentDirectoryEntry,
   ResidentSnapshot,
+  ResourceType,
+  ServerStackMeta,
   SpecialtyAvailability,
   TempoInfo,
+  TimelapseDelta,
   TimelapseResponse,
   UserNotification,
 } from './types';
 
 const DEFAULT_SHARD_ID = 'district-01';
+
 const AESTHETICS: { id: AestheticTag; label: string; desc: string }[] = [
   { id: 'MINIMALIST_TIMBER', label: 'Minimalist Timber', desc: 'Sunlit cedar pavilions & serene courtyards' },
   { id: 'GARDEN_COTTAGE', label: 'Garden Cottage', desc: 'Terracotta roofs, stucco & lush greenhouses' },
@@ -24,13 +29,45 @@ const AESTHETICS: { id: AestheticTag; label: string; desc: string }[] = [
   { id: 'RETRO_NEON', label: 'Retro Neon', desc: 'Midnight slate towers & lively rooftop synth culture' },
 ];
 
+const RESOURCE_META: Record<ResourceType, { label: string; icon: string }> = {
+  TIMBER: { label: 'Timber', icon: '🪵' },
+  STONE: { label: 'Stone', icon: '🪨' },
+  FLORA: { label: 'Flora', icon: '🌿' },
+  ACOUSTICS: { label: 'Acoustics', icon: '🎵' },
+  TRANSIT_KIT: { label: 'Transit', icon: '🚋' },
+};
+
+const SPECIALTY_PRODUCTION: Record<CraftSpecialty, string> = {
+  TIMBERCRAFT: 'Timbercraft (+1 Timber / hr)',
+  MASONRY: 'Masonry (+1 Stone / hr)',
+  LANDSCAPING: 'Landscaping (+1 Flora / hr)',
+  ACOUSTICS_VENUES: 'Acoustics (+1 Acoustics / hr)',
+  URBAN_LOGISTICS: 'Urban Logistics (+1 Transit / hr)',
+};
+
+interface ActivityItem {
+  id: string;
+  icon: string;
+  text: string;
+  sub: string;
+  fresh?: boolean;
+}
+
 interface AppState {
   shardId: string;
   mode: 'spectator' | 'resident';
+  activeTab: 'agent' | 'economy' | 'social';
+  devOpen: boolean;
+  connected: boolean;
+  stackMeta: ServerStackMeta | null;
   map: MapSnapshot | null;
+  directoryByResident: Map<string, ResidentDirectoryEntry>;
+  directoryByUser: Map<string, ResidentDirectoryEntry>;
   tempo: TempoInfo | null;
   timelapse: TimelapseResponse | null;
   resident: ResidentSnapshot | null;
+  recentDeltas: Partial<Record<ResourceType, number>>;
+  localActivity: ActivityItem[];
   escalations: HumanEscalation[];
   notifications: UserNotification[];
   specialties: SpecialtyAvailability[];
@@ -39,11 +76,9 @@ interface AppState {
   chatMessages: LandmarkChatMessage[];
   selected: SelectionEvent | null;
   showCovenants: boolean;
-  // Timelapse playback state
   tlPlaying: boolean;
   tlSpeed: 1 | 2 | 4;
   tlIndex: number;
-  // Onboarding wizard state
   obStep: number;
   obSpecialty: CraftSpecialty;
   obAesthetic: AestheticTag;
@@ -53,10 +88,18 @@ interface AppState {
 const state: AppState = {
   shardId: DEFAULT_SHARD_ID,
   mode: 'spectator',
+  activeTab: 'agent',
+  devOpen: new URLSearchParams(window.location.search).get('dev') === '1',
+  connected: true,
+  stackMeta: null,
   map: null,
+  directoryByResident: new Map(),
+  directoryByUser: new Map(),
   tempo: null,
   timelapse: null,
   resident: null,
+  recentDeltas: {},
+  localActivity: [],
   escalations: [],
   notifications: [],
   specialties: [],
@@ -89,6 +132,161 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
+function formatEnum(val: string): string {
+  return val
+    .toLowerCase()
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function shortName(displayName: string): string {
+  const idx = displayName.indexOf('#');
+  return idx > 1 ? displayName.slice(0, idx).trim() : displayName.trim();
+}
+
+function resolveResidentName(residentId: string | null | undefined, keepNumber = false): string {
+  if (!residentId) return 'Neighbor';
+  const entry = state.directoryByResident.get(residentId);
+  if (entry) return keepNumber ? entry.displayName : shortName(entry.displayName);
+  const m = residentId.match(/res-[^-]+-[^-]+-(\d+)/);
+  return m ? `Neighbor #${m[1]}` : 'Neighbor';
+}
+
+function resolveUserName(userId: string): string {
+  const entry = state.directoryByUser.get(userId);
+  if (entry) return shortName(entry.displayName);
+  if (state.resident?.userId === userId) return shortName(state.resident.displayName);
+  const m = userId.match(/founding-(\d+)/i);
+  if (m) return `Founder #${m[1]}`;
+  return userId.replace(/^human-/i, '').replace(/-\d{4}$/, '');
+}
+
+function formatBlueprintLabel(bpId: string | null | undefined): string {
+  if (!bpId) return 'Vacant Pad';
+  if (bpId.startsWith('LM_')) return formatLandmarkTitle('', bpId);
+  return bpId
+    .replace(/^RES_T\d_/, '')
+    .replace(/^ROAD_T\d_/, '')
+    .toLowerCase()
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function formatResourceLabel(res: string): string {
+  const meta = RESOURCE_META[res as ResourceType];
+  return meta ? meta.label : formatEnum(res);
+}
+
+function formatTickClock(tick: number): string {
+  const day = Math.floor(tick / 96) + 1;
+  const mins = (tick % 96) * 15;
+  const hh = String(Math.floor(mins / 60)).padStart(2, '0');
+  const mm = String(mins % 60).padStart(2, '0');
+  return `Day ${day} · ${hh}:${mm}`;
+}
+
+function humanizeDeltaEvent(evt: TimelapseDelta): ActivityItem {
+  const actor = resolveResidentName(evt.actorId);
+  const sub = formatTickClock(evt.tickNumber);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let data: Record<string, any> = {};
+  try {
+    data = JSON.parse(evt.deltaJson) as Record<string, unknown>;
+  } catch {
+    // fallback
+  }
+
+  const kind = evt.eventType.toUpperCase();
+  if (kind.includes('TRADE')) {
+    const partner = resolveResidentName(data.target_resident_id ?? data.targetResidentId);
+    const oQty = data.offer_qty ?? data.offerQty ?? '?';
+    const oRes = formatResourceLabel(String(data.offer_resource ?? data.offerResource ?? 'TIMBER'));
+    const rQty = data.request_qty ?? data.requestQty ?? '?';
+    const rRes = formatResourceLabel(String(data.request_resource ?? data.requestResource ?? 'STONE'));
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🤝',
+      text: `${actor} traded ${oQty} ${oRes} to ${partner} for ${rQty} ${rRes}`,
+      sub,
+    };
+  }
+  if (kind === 'BUILD_COMPLETED') {
+    const pid = data.plotId ?? data.PlotId ?? '?';
+    const tier = data.tier ?? data.Tier ?? 1;
+    const bp = formatBlueprintLabel(data.blueprintId ?? data.BlueprintId);
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🏡',
+      text: `${actor} completed Tier ${tier} ${bp} on Plot #${pid}`,
+      sub,
+    };
+  }
+  if (kind === 'BUILD_STARTED') {
+    const pid = data.plotId ?? data.PlotId ?? '?';
+    const bp = formatBlueprintLabel(data.blueprintId ?? data.BlueprintId);
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🔨',
+      text: `${actor} broke ground on ${bp} at Plot #${pid}`,
+      sub,
+    };
+  }
+  if (kind === 'LANDMARK_COMPLETED') {
+    const zone = String(data.landmarkZoneId ?? data.LandmarkZoneId ?? 'LM');
+    const name = formatLandmarkTitle(zone, data.blueprintId ?? data.BlueprintId ?? null);
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '★',
+      text: `${name} (${zone}) opened — Stage 2 human chat unlocked`,
+      sub,
+    };
+  }
+  if (kind === 'LANDMARK_STARTED') {
+    const zone = String(data.landmarkZoneId ?? data.LandmarkZoneId ?? 'LM');
+    const name = formatLandmarkTitle(zone, data.blueprintId ?? data.BlueprintId ?? null);
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🏗',
+      text: `Neighbors broke ground on ${name} (${zone})`,
+      sub,
+    };
+  }
+  if (kind === 'PLOT_CLAIMED') {
+    const pid = data.plotId ?? data.PlotId ?? '?';
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🌱',
+      text: `${actor} moved into Plot #${pid}`,
+      sub,
+    };
+  }
+  if (kind.includes('ROAD')) {
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '🛣',
+      text: `Neighbors upgraded a shared avenue`,
+      sub,
+    };
+  }
+  if (kind.includes('ZONING') || kind.includes('COVENANT')) {
+    return {
+      id: `evt-${evt.eventSeq}`,
+      icon: '📜',
+      text: `Neighborhood ratified a micro-zoning covenant`,
+      sub,
+    };
+  }
+
+  return {
+    id: `evt-${evt.eventSeq}`,
+    icon: '✨',
+    text: `${actor} · ${formatEnum(evt.eventType)}`,
+    sub,
+  };
+}
+
 let toastTimer: number | null = null;
 function showToast(message: string): void {
   const t = el<HTMLDivElement>('toast');
@@ -100,15 +298,20 @@ function showToast(message: string): void {
 
 const client = new District50Client({
   onLatencySample: (ms, op) => {
-    const pill = el<HTMLDivElement>('latency-pill');
+    const pill = el<HTMLElement>('latency-pill');
     pill.textContent = `${ms.toFixed(1)} ms`;
-    pill.title = `Last fast-path op (${op}): ${ms.toFixed(2)} ms · SLA P95 < 50 ms`;
+    pill.title = `Last op (${op}): ${ms.toFixed(2)} ms · SLA P95 < 50 ms`;
+  },
+  onStackMeta: (meta) => {
+    state.stackMeta = meta;
+    el('dev-stack-badge').textContent = `Stack: ${meta.storage} · ${meta.embeddings} · ${meta.planner}`;
   },
   onMapPush: (map) => {
+    state.connected = true;
     state.map = map;
     renderer.updateSnapshot(map);
     renderTopBar();
-    renderSpectatorPanel();
+    renderContextDock();
     syncSelectionFromMap();
     if (state.mode === 'resident' && state.resident) {
       void refreshResidentState();
@@ -117,6 +320,7 @@ const client = new District50Client({
       state.timelapse = tl;
       if (!state.tlPlaying) state.tlIndex = tl.deltas.length;
       renderTimelapseControls();
+      renderActivityFeeds();
     });
   },
   onLandmarkChatPush: (msg) => {
@@ -131,7 +335,7 @@ const tooltip = el<HTMLDivElement>('map-tooltip');
 const renderer = new IsometricMapRenderer(el<HTMLDivElement>('canvas-stage'), {
   onSelect: (sel) => {
     state.selected = sel;
-    renderInspector();
+    renderContextDock();
   },
   onHover: (hover) => {
     if (!hover.text) {
@@ -139,36 +343,86 @@ const renderer = new IsometricMapRenderer(el<HTMLDivElement>('canvas-stage'), {
       return;
     }
     tooltip.textContent = hover.text;
-    tooltip.style.left = `${hover.clientX + 14}px`;
-    tooltip.style.top = `${hover.clientY + 14}px`;
+    tooltip.style.left = `${Math.min(window.innerWidth - 280, hover.clientX + 14)}px`;
+    tooltip.style.top = `${Math.max(76, hover.clientY + 14)}px`;
     tooltip.classList.remove('hidden');
   },
 });
 
-// ── Top Bar & Spectator Rendering ───────────────────────────────────────────────────────────
+// ── Top Bar & Unified Context Dock Routing ──────────────────────────────────────────────────
 
 function renderTopBar(): void {
-  if (!state.map) return;
-  const day = Math.floor(state.map.currentTick / 96) + 1;
-  const totalMinutes = (state.map.currentTick % 96) * 15;
-  const hh = String(Math.floor(totalMinutes / 60)).padStart(2, '0');
-  const mm = String(totalMinutes % 60).padStart(2, '0');
-  const tempoTag =
-    state.tempo?.tempoPreset === 'LIVE_24_MIN_DAY' ? ' · 24m/day' : state.tempo ? ' · 24h/day' : '';
+  if (state.map) {
+    el('shard-subtitle').textContent = state.map.name;
+    el('seat-counter').textContent = `${state.map.occupiedSeats} / ${state.map.maxSeats} Homes`;
+    el('clock-pill').textContent = formatTickClock(state.map.currentTick);
+  }
 
-  el('shard-subtitle').textContent = `${state.map.shardId} · ${state.map.name}`;
-  el('seat-counter').textContent = `${state.map.occupiedSeats} / ${state.map.maxSeats} Seats`;
-  el('clock-pill').textContent = `Day ${day} · ${hh}:${mm}${tempoTag}`;
+  const connPill = el('conn-status-pill');
+  connPill.classList.toggle('offline', !state.connected);
+  el('conn-status-text').textContent = state.connected ? 'Connected' : 'Reconnecting';
 
   el('btn-mode-spectator').classList.toggle('active', state.mode === 'spectator');
   el('btn-mode-resident').classList.toggle('active', state.mode === 'resident');
-  el('spectator-panel').classList.toggle('hidden', state.mode !== 'spectator');
-  el('resident-panel').classList.toggle('hidden', state.mode !== 'resident');
+
+  // Fix auth-state conflict: show Claim Founding Seat ONLY when NOT signed in as a resident
+  const isSignedInResident = state.mode === 'resident' && Boolean(state.resident);
+  el('btn-claim-seat').classList.toggle('hidden', isSignedInResident);
+  const resChip = el('btn-resident-pill');
+  resChip.classList.toggle('hidden', !isSignedInResident);
+  if (state.resident) {
+    el('resident-pill-label').textContent = `${shortName(state.resident.displayName)} · #${state.resident.ownedPlotId ?? '--'}`;
+  }
+
+  // Dev drawer transport readout (strictly inside collapsed dev panel!)
+  el('dev-transport-val').textContent =
+    state.mode === 'resident'
+      ? client.isHubConnected
+        ? 'JWT · SignalR MsgPack'
+        : 'JWT · REST Fast Path'
+      : 'CDN Snapshot (3s)';
+
+  if (state.tempo) {
+    el('playtest-tempo-label').textContent =
+      state.tempo.tempoPreset === 'LIVE_24_MIN_DAY'
+        ? `24m/day · ${state.tempo.tickIntervalSeconds}s`
+        : '24h/day · 15m';
+  }
+
+  el('dev-drawer').classList.toggle('hidden', !state.devOpen);
+  el('btn-dev-toggle').classList.toggle('active', state.devOpen);
 
   const unread = state.notifications.filter((n) => !n.isRead).length;
   const badge = el('notif-badge');
   badge.textContent = String(unread);
   badge.classList.toggle('hidden', unread === 0);
+}
+
+function renderContextDock(): void {
+  const inspecting = Boolean(state.selected);
+  el('inspector-view').classList.toggle('hidden', !inspecting);
+  el('resident-panel').classList.toggle('hidden', inspecting || state.mode !== 'resident');
+  el('spectator-panel').classList.toggle('hidden', inspecting || state.mode !== 'spectator');
+
+  if (inspecting) {
+    renderDockedInspector();
+  } else if (state.mode === 'resident') {
+    renderResidentPanel();
+  } else {
+    renderSpectatorPanel();
+  }
+}
+
+function setActiveTab(tab: 'agent' | 'economy' | 'social'): void {
+  state.activeTab = tab;
+  document.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
+    const active = btn.dataset.tab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  el('tab-pane-agent').classList.toggle('hidden', tab !== 'agent');
+  el('tab-pane-economy').classList.toggle('hidden', tab !== 'economy');
+  el('tab-pane-social').classList.toggle('hidden', tab !== 'social');
 }
 
 function syncSelectionFromMap(): void {
@@ -177,16 +431,18 @@ function syncSelectionFromMap(): void {
     const fresh = state.map.plots.find((p) => p.plotId === state.selected?.plot?.plotId);
     if (fresh) {
       state.selected = { kind: 'plot', plot: fresh };
-      renderInspector();
+      renderDockedInspector();
     }
   } else if (state.selected.kind === 'landmark' && state.selected.landmark) {
     const fresh = state.map.landmarks.find((l) => l.landmarkZoneId === state.selected?.landmark?.landmarkZoneId);
     if (fresh) {
       state.selected = { kind: 'landmark', landmark: fresh };
-      renderInspector();
+      renderDockedInspector();
     }
   }
 }
+
+// ── Explore / Spectator Feed ────────────────────────────────────────────────────────────────
 
 function renderSpectatorPanel(): void {
   if (!state.map) return;
@@ -195,14 +451,14 @@ function renderSpectatorPanel(): void {
   const vacantSeats = state.map.maxSeats - state.map.occupiedSeats;
 
   el('spectator-stats').innerHTML = `
-    <div class="stat-box"><strong>${builtPlots}</strong><span>Built Plots</span></div>
+    <div class="stat-box"><strong>${builtPlots}</strong><span>Homes</span></div>
     <div class="stat-box"><strong>${doneLandmarks}</strong><span>Landmarks</span></div>
-    <div class="stat-box"><strong>${state.map.activeCovenants.length}</strong><span>Covenants</span></div>
+    <div class="stat-box"><strong>${state.map.activeCovenants.length}</strong><span>Districts</span></div>
   `;
 
   el('spectator-covenants').innerHTML =
     state.map.activeCovenants.length === 0
-      ? '<div class="muted">No zoning covenants ratified yet.</div>'
+      ? '<div class="muted">No zoning districts ratified yet.</div>'
       : state.map.activeCovenants
           .map(
             (c) => `
@@ -216,13 +472,14 @@ function renderSpectatorPanel(): void {
   const lmContainer = el('spectator-landmarks');
   lmContainer.innerHTML = state.map.landmarks
     .filter((l) => l.status === 'COMPLETED' || l.status === 'BUILDING')
-    .map(
-      (l) => `
+    .map((l) => {
+      const title = formatLandmarkTitle(l.landmarkZoneId, l.blueprintId);
+      return `
       <div class="mini-card" data-zone="${escapeHtml(l.landmarkZoneId)}">
-        <strong>${escapeHtml(l.landmarkZoneId)} · ${escapeHtml(shortLandmarkName(l.blueprintId))}</strong>
-        <div class="muted">${l.status === 'COMPLETED' ? `Completed · ${l.coOwners.length} Human Co-Owners` : `Under Construction (${Math.round(l.buildProgress * 100)}%)`}</div>
-      </div>`,
-    )
+        <strong>${escapeHtml(l.landmarkZoneId)} · ${escapeHtml(title)}</strong>
+        <div class="muted">${l.status === 'COMPLETED' ? `Open · ${l.coOwners.length} Human Co-Owners` : `Building (${Math.round(l.buildProgress * 100)}%)`}</div>
+      </div>`;
+    })
     .join('');
 
   lmContainer.querySelectorAll<HTMLElement>('[data-zone]').forEach((card) => {
@@ -231,27 +488,25 @@ function renderSpectatorPanel(): void {
       if (lm) {
         state.selected = { kind: 'landmark', landmark: lm };
         renderer.setSelection(null, lm.landmarkZoneId);
-        renderInspector();
+        renderer.panToLandmark(lm.landmarkZoneId);
+        renderContextDock();
       }
     });
   });
 
   el('spectator-waitlist-note').textContent =
     vacantSeats > 0
-      ? `${vacantSeats} Founding 50 seats currently open in ${state.map.shardId}.`
-      : `Shard full (50/50) · ${state.waitlistCount} queued on Priority Waitlist.`;
+      ? `${vacantSeats} Founding 50 homes currently open.`
+      : `Neighborhood full (50/50) · ${state.waitlistCount} on waitlist.`;
+
+  renderActivityFeeds();
 }
 
-// ── Contextual Left Inspector (Plot / Landmark) ─────────────────────────────────────────────
+// ── Docked Contextual Inspector (Replaces Left Floating Panel) ──────────────────────────────
 
-function renderInspector(): void {
-  const panel = el('inspector-panel');
-  if (!state.selected) {
-    panel.classList.add('hidden');
-    return;
-  }
-
-  panel.classList.remove('hidden');
+function renderDockedInspector(): void {
+  if (!state.selected) return;
+  el('btn-close-inspector').textContent = state.mode === 'resident' ? '← Back to My Home' : '← Back to Feed';
 
   if (state.selected.kind === 'plot' && state.selected.plot) {
     renderPlotInspector(state.selected.plot);
@@ -261,8 +516,10 @@ function renderInspector(): void {
 }
 
 function renderPlotInspector(plot: PlotSnapshot): void {
-  el('inspector-badge').textContent = `PLOT · GRID (${plot.x}, ${plot.y})`;
-  el('inspector-title').textContent = `Plot #${String(plot.plotId).padStart(2, '0')}`;
+  const ownerEntry = plot.ownerResidentId ? state.directoryByResident.get(plot.ownerResidentId) : undefined;
+  const ownerLabel = ownerEntry ? ownerEntry.displayName : resolveResidentName(plot.ownerResidentId, true);
+  el('inspector-badge').textContent = `PLOT #${String(plot.plotId).padStart(2, '0')} · GRID (${plot.x}, ${plot.y})`;
+  el('inspector-title').textContent = plot.ownerResidentId ? ownerLabel : `Vacant Plot #${String(plot.plotId).padStart(2, '0')}`;
 
   const covenant = state.map?.activeCovenants.find((c) => c.plotIds.includes(plot.plotId));
   const isVacant = !plot.ownerResidentId;
@@ -270,10 +527,10 @@ function renderPlotInspector(plot: PlotSnapshot): void {
   const body = el('inspector-body');
   if (isVacant) {
     body.innerHTML = `
-      <p class="muted">This 7×7 residential parcel is vacant and available for a Founding 50 human resident.</p>
-      <div class="kv-row"><span>Status</span><strong>Vacant</strong></div>
+      <p class="muted">This 7×7 sunlit residential plot is open for a Founding 50 resident.</p>
+      <div class="kv-row"><span>Status</span><strong>Open Plot</strong></div>
       <div class="kv-row"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Neighborhood')}</strong></div>
-      <div style="margin-top: 12px">
+      <div style="margin-top: 14px">
         <button id="btn-inspect-claim" class="btn btn-primary" style="width: 100%">Claim Plot #${plot.plotId}</button>
       </div>
     `;
@@ -282,53 +539,59 @@ function renderPlotInspector(plot: PlotSnapshot): void {
   }
 
   body.innerHTML = `
-    <div class="kv-row"><span>Resident ID</span><code>${escapeHtml(plot.ownerResidentId ?? '')}</code></div>
-    <div class="kv-row"><span>Aesthetic</span><strong>${escapeHtml(formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER'))}</strong></div>
-    <div class="kv-row"><span>Structure Tier</span><strong>Tier ${plot.tier}</strong></div>
-    <div class="kv-row"><span>Blueprint</span><code>${escapeHtml(plot.blueprintId ?? 'Vacant Pad')}</code></div>
-    <div class="kv-row"><span>Build Progress</span><strong>${Math.round(plot.buildProgress * 100)}%</strong></div>
+    <div class="kv-row"><span>Resident</span><strong>${escapeHtml(ownerLabel)}</strong></div>
+    ${ownerEntry ? `<div class="kv-row"><span>Craft Specialty</span><strong>${escapeHtml(formatEnum(ownerEntry.specialty))}</strong></div>` : ''}
+    <div class="kv-row"><span>Architecture</span><strong>${escapeHtml(formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER'))}</strong></div>
+    <div class="kv-row"><span>Home</span><strong>Tier ${plot.tier} · ${escapeHtml(formatBlueprintLabel(plot.blueprintId))}</strong></div>
+    <div class="kv-row"><span>Construction</span><strong>${Math.round(plot.buildProgress * 100)}%</strong></div>
     <div class="kv-row"><span>Aesthetic Score</span><strong>${plot.aestheticScore} / 100</strong></div>
-    <div class="kv-row"><span>Zoning Covenant</span><strong>${escapeHtml(covenant?.districtName ?? 'None')}</strong></div>
-    ${plot.grandfatheredCovenantId ? '<div class="inline-feedback" style="margin-top:8px">Grandfathered under active covenant (§6.6).</div>' : ''}
+    <div class="kv-row"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'None')}</strong></div>
+    ${plot.grandfatheredCovenantId ? '<div class="inline-feedback" style="margin-top:8px">Grandfathered under active district covenant.</div>' : ''}
     ${
       state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId
-        ? `<div style="margin-top: 12px"><button id="btn-play-as-owner" class="btn btn-secondary" style="width:100%">Play as Plot #${plot.plotId} Resident</button></div>`
+        ? `<div style="margin-top: 14px"><button id="btn-play-as-owner" class="btn btn-secondary" style="width:100%">Switch to ${escapeHtml(shortName(ownerLabel))}</button></div>`
         : ''
     }
   `;
 
   if (state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId) {
     const ownerId = plot.ownerResidentId;
-    el('btn-play-as-owner').addEventListener('click', () => void enterResidentMode(ownerId));
+    el('btn-play-as-owner').addEventListener('click', () => {
+      state.selected = null;
+      void enterResidentMode(ownerId);
+    });
   }
 }
 
 function renderLandmarkInspector(lm: LandmarkSnapshot): void {
+  const title = formatLandmarkTitle(lm.landmarkZoneId, lm.blueprintId);
   el('inspector-badge').textContent = `COMMUNAL LANDMARK · ${lm.landmarkZoneId}`;
-  el('inspector-title').textContent = shortLandmarkName(lm.blueprintId);
+  el('inspector-title').textContent = title;
 
   const currentUserId = state.resident?.userId;
   const isCoOwner =
     Boolean(currentUserId) && lm.coOwners.some((o) => o.userId === currentUserId && o.role === 'CO_OWNER');
 
+  const ownerChips =
+    lm.coOwners.length > 0
+      ? `<div class="coowner-chips">${lm.coOwners
+          .map((o) => `<span class="coowner-chip">${escapeHtml(resolveUserName(o.userId))}</span>`)
+          .join('')}</div>`
+      : '';
+
   const body = el('inspector-body');
   body.innerHTML = `
-    <div class="kv-row"><span>Status</span><strong>${escapeHtml(lm.status)}</strong></div>
-    <div class="kv-row"><span>Blueprint</span><code>${escapeHtml(lm.blueprintId ?? 'Unassigned')}</code></div>
-    <div class="kv-row"><span>Build Progress</span><strong>${Math.round(lm.buildProgress * 100)}%</strong></div>
-    <div class="kv-row"><span>Co-Owners</span><strong>${lm.coOwners.length} Humans</strong></div>
-    ${
-      lm.coOwners.length > 0
-        ? `<div class="muted" style="margin-top:8px">Co-owners: ${lm.coOwners.map((o) => escapeHtml(o.userId)).join(', ')}</div>`
-        : ''
-    }
-    <div style="margin-top: 12px">
+    <div class="kv-row"><span>Status</span><strong>${escapeHtml(formatEnum(lm.status))}</strong></div>
+    <div class="kv-row"><span>Progress</span><strong>${Math.round(lm.buildProgress * 100)}%</strong></div>
+    <div class="kv-row"><span>Human Co-Owners</span><strong>${lm.coOwners.length}</strong></div>
+    ${ownerChips}
+    <div style="margin-top: 14px">
       ${
         lm.status === 'COMPLETED' && isCoOwner
-          ? `<button id="btn-open-lm-chat" class="btn btn-primary" style="width:100%">Open Stage 2 Human Chat</button>`
+          ? `<button id="btn-open-lm-chat" class="btn btn-social" style="width:100%">💬 Open Stage 2 Human Chat</button>`
           : lm.status === 'COMPLETED'
-            ? `<div class="muted">Stage 2 human-only chat is strictly restricted to verified co-owners (FR-09). Switch to Resident #01 to preview LM-1 / LM-2 chat.</div>`
-            : `<div class="muted">Stage 2 human chat unlocks automatically upon landmark completion.</div>`
+            ? `<div class="muted">Stage 2 human-only chat is private to verified co-owners. Preview Ada #01 to try LM-1 / LM-2 chat.</div>`
+            : `<div class="muted">Private human-only chat unlocks automatically when construction finishes.</div>`
       }
     </div>
   `;
@@ -338,59 +601,43 @@ function renderLandmarkInspector(lm: LandmarkSnapshot): void {
   }
 }
 
-// ── Resident Control Panel (CP, Inventory, Directives, Decision Cards) ──────────────────────
+// ── Resident Tabbed Panel (Agent / Economy / Social) ────────────────────────────────────────
 
 function renderResidentPanel(): void {
   const res = state.resident;
   if (!res) return;
 
-  el('res-transport-badge').textContent = client.isHubConnected
-    ? 'JWT VERIFIED · SIGNALR MESSAGEPACK'
-    : 'JWT VERIFIED · RESIDENT FAST PATH';
-  el('res-name').textContent = `${res.displayName} (Plot #${res.ownedPlotId ?? '--'})`;
-  el('res-cp-chip').textContent = `${res.civicEnergy} / 10 CP`;
-  el('res-specialty-tag').textContent = res.specialty;
+  el('res-name').textContent = shortName(res.displayName);
+  el('res-plot-label').textContent = `Plot #${res.ownedPlotId ?? '--'}`;
+  el('res-cp-val').textContent = `${res.civicEnergy}/10`;
+  el('res-specialty-tag').textContent = formatEnum(res.specialty);
   el('res-aesthetic-tag').textContent = formatEnum(res.aesthetic);
-  el('res-status-tag').textContent = res.status;
-  el('res-directive-quota').textContent = `${res.directivesUsedToday} / 3 used today`;
+  el('res-status-tag').textContent = formatEnum(res.status);
+  el('res-directive-quota').textContent = `${res.directivesUsedToday} / 3 today`;
+  el('econ-specialty-detail').textContent = SPECIALTY_PRODUCTION[res.specialty] ?? formatEnum(res.specialty);
 
-  const ptStrip = el('playtest-strip');
-  ptStrip.classList.toggle('hidden', !state.tempo?.devPlaytestEnabled);
-  if (state.tempo) {
-    el('playtest-tempo-label').textContent =
-      state.tempo.tempoPreset === 'LIVE_24_MIN_DAY'
-        ? `24m Day · ${state.tempo.tickIntervalSeconds}s/tick`
-        : 'Cozy 24h Day';
-  }
+  // Tab Badges
+  const cardBadge = el('tab-badge-cards');
+  cardBadge.textContent = String(state.escalations.length);
+  cardBadge.classList.toggle('hidden', state.escalations.length === 0);
 
-  el('res-inventory-grid').innerHTML = res.inventory
-    .map(
-      (i) => `
-      <div class="inv-cell" title="${i.resource}: ${i.availableQty} available, ${i.escrowedQty} escrowed">
-        <div class="inv-qty">${i.availableQty}</div>
-        <div class="inv-name">${i.resource.replace('_KIT', '')}</div>
-        ${i.escrowedQty > 0 ? `<div class="inv-escrow">+${i.escrowedQty} esc</div>` : ''}
-      </div>`,
-    )
-    .join('');
+  const hasLowStock = res.inventory.some((i) => i.availableQty <= 6);
+  el('tab-badge-low').classList.toggle('hidden', !hasLowStock);
 
-  el('res-directives-list').innerHTML = res.activeDirectives
-    .slice(-4)
-    .reverse()
-    .map(
-      (d) => `
-      <li>
-        <span class="eyebrow">${escapeHtml(d.kind)}</span><br />
-        ${escapeHtml(d.sanitizedText)}
-      </li>`,
-    )
-    .join('');
+  const myLandmarks = (state.map?.landmarks ?? []).filter(
+    (l) => l.status === 'COMPLETED' && l.coOwners.some((o) => o.userId === res.userId && o.role === 'CO_OWNER'),
+  );
+  const socialBadge = el('tab-badge-social');
+  socialBadge.textContent = String(myLandmarks.length);
+  socialBadge.classList.toggle('hidden', myLandmarks.length === 0);
 
+  // ── TAB 1: Decision Cards (Collapsed single-line pill when 0 pending!) ──
+  el('decision-cards-collapsed').classList.toggle('hidden', state.escalations.length > 0);
+  el('decision-cards-expanded').classList.toggle('hidden', state.escalations.length === 0);
   el('res-card-count').textContent = `${state.escalations.length} pending`;
-  const cardsEl = el('decision-cards-list');
-  if (state.escalations.length === 0) {
-    cardsEl.innerHTML = '<div class="muted">All daily high-stakes decisions resolved! Your agent is autonomously working.</div>';
-  } else {
+
+  if (state.escalations.length > 0) {
+    const cardsEl = el('decision-cards-list');
     cardsEl.innerHTML = state.escalations
       .map((card) => {
         let title = formatEnum(card.cardType);
@@ -400,18 +647,18 @@ function renderResidentPanel(): void {
           if (parsed.title) title = parsed.title;
           if (parsed.summary) summary = parsed.summary;
         } catch {
-          // Keep raw summary text
+          // keep summary
         }
         return `
           <div class="decision-card" data-esc="${escapeHtml(card.escalationId)}">
             <div class="decision-card-head">
-              <span class="eyebrow">${escapeHtml(card.cardType)}</span>
-              <span class="muted">48h TTL</span>
+              <span class="eyebrow">${escapeHtml(formatEnum(card.cardType))}</span>
+              <span class="muted">48h window</span>
             </div>
             <div class="decision-card-title">${escapeHtml(title)}</div>
             <div class="decision-card-summary">${escapeHtml(summary)}</div>
             <div class="decision-card-actions">
-              <button class="btn btn-sm btn-approve" data-act="APPROVED">Approve</button>
+              <button class="btn btn-sm btn-primary" data-act="APPROVED">Approve</button>
               <button class="btn btn-sm btn-secondary" data-act="COUNTERED">Counter</button>
               <button class="btn btn-sm btn-veto" data-act="REJECTED">Veto</button>
             </div>
@@ -432,8 +679,8 @@ function renderResidentPanel(): void {
           if (result.succeeded) {
             showToast(
               decision === 'APPROVED'
-                ? 'Decision approved! Landmark construction & neighborhood state updated.'
-                : `Decision ratified (${decision}) in fast path.`,
+                ? 'Approved! Neighborhood construction updated.'
+                : `Decision recorded (${formatEnum(decision)}).`,
             );
             await refreshMapAndTimelapse();
             await refreshResidentState();
@@ -442,29 +689,70 @@ function renderResidentPanel(): void {
             btn.disabled = false;
           }
         } catch (err) {
-          showToast(`Error resolving card: ${err instanceof Error ? err.message : String(err)}`);
+          showToast(`Error: ${err instanceof Error ? err.message : String(err)}`);
           btn.disabled = false;
         }
       });
     });
   }
 
-  // Stage 2 Co-Owned Landmarks shortcut list (FR-09)
-  const myLandmarks = (state.map?.landmarks ?? []).filter(
-    (l) => l.status === 'COMPLETED' && l.coOwners.some((o) => o.userId === res.userId && o.role === 'CO_OWNER'),
-  );
+  // Directives list
+  el('res-directives-list').innerHTML = res.activeDirectives
+    .slice(-3)
+    .reverse()
+    .map(
+      (d) => `
+      <li>
+        <span class="eyebrow">${escapeHtml(d.kind === 'STANDING_ORDER' ? 'Standing Order' : 'Steering Note')}</span>
+        ${escapeHtml(d.sanitizedText)}
+      </li>`,
+    )
+    .join('');
+
+  // ── TAB 2: 5-Material Barter Ledger (Icons + Progress Bar + Low Highlight + Deltas) ──
+  el('res-inventory-grid').innerHTML = res.inventory
+    .map((i) => {
+      const meta = RESOURCE_META[i.resource] ?? { label: i.resource, icon: '📦' };
+      const pct = Math.min(100, Math.max(0, i.availableQty));
+      const isLow = i.availableQty <= 6;
+      const delta = state.recentDeltas[i.resource] ?? 0;
+      const deltaBadge =
+        delta !== 0
+          ? `<span class="inv-delta ${delta > 0 ? 'pos' : 'neg'}">${delta > 0 ? `+${delta}` : delta}</span>`
+          : '';
+      return `
+      <div class="inv-cell ${isLow ? 'low-stock' : ''}" title="${meta.label}: ${i.availableQty} / 100${i.escrowedQty > 0 ? ` (${i.escrowedQty} in escrow)` : ''}">
+        ${deltaBadge}
+        <div class="inv-icon" aria-hidden="true">${meta.icon}</div>
+        <div class="inv-qty">${i.availableQty}</div>
+        <div class="inv-name">${meta.label}</div>
+        <div class="inv-bar"><div class="inv-bar-fill" style="width:${pct}%"></div></div>
+        ${i.escrowedQty > 0 ? `<div class="inv-escrow">+${i.escrowedQty} esc</div>` : ''}
+      </div>`;
+    })
+    .join('');
+
+  // ── TAB 3: Stage 2 Co-Owned Landmark Hangouts + Zoning Districts ──
   const resLmEl = el('res-landmarks-list');
   if (myLandmarks.length === 0) {
-    resLmEl.innerHTML = '<div class="muted">Complete a 3–5 co-owner landmark to unlock private Stage 2 human chat.</div>';
+    resLmEl.innerHTML =
+      '<div class="muted">Complete a 3–5 neighbor landmark to unlock your private Stage 2 human chat room.</div>';
   } else {
     resLmEl.innerHTML = myLandmarks
-      .map(
-        (lm) => `
+      .map((lm) => {
+        const title = formatLandmarkTitle(lm.landmarkZoneId, lm.blueprintId);
+        const ownerChips = lm.coOwners
+          .map((o) => `<span class="coowner-chip">${escapeHtml(resolveUserName(o.userId))}</span>`)
+          .join('');
+        return `
         <div class="mini-card" data-open-chat="${escapeHtml(lm.landmarkZoneId)}">
-          <strong>${escapeHtml(lm.landmarkZoneId)} · ${escapeHtml(shortLandmarkName(lm.blueprintId))}</strong>
-          <div class="muted">Open Stage 2 Human Chat (${lm.coOwners.length} co-owners) →</div>
-        </div>`,
-      )
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <strong>${escapeHtml(lm.landmarkZoneId)} · ${escapeHtml(title)}</strong>
+            <button type="button" class="btn btn-social btn-sm">Chat</button>
+          </div>
+          <div class="coowner-chips">${ownerChips}</div>
+        </div>`;
+      })
       .join('');
 
     resLmEl.querySelectorAll<HTMLElement>('[data-open-chat]').forEach((card) => {
@@ -474,6 +762,48 @@ function renderResidentPanel(): void {
       });
     });
   }
+
+  const covs = state.map?.activeCovenants ?? [];
+  el('res-covenants-list').innerHTML =
+    covs.length === 0
+      ? '<div class="muted">No zoning districts ratified yet.</div>'
+      : covs
+          .map(
+            (c) => `
+          <div class="mini-card">
+            <strong>${escapeHtml(c.districtName)}</strong>
+            <div class="muted">${c.plotIds.length} plots · Max noise ${c.rules.maxNoiseLevel} · Min green ${Math.round(c.rules.minGreenRatio * 100)}%</div>
+          </div>`,
+          )
+          .join('');
+
+  renderActivityFeeds();
+}
+
+function renderActivityFeeds(): void {
+  const deltas = state.timelapse?.deltas ?? [];
+  const fromTimeline = deltas.slice(-14).reverse().map(humanizeDeltaEvent);
+  const combined = [...state.localActivity, ...fromTimeline].slice(0, 18);
+
+  const html =
+    combined.length === 0
+      ? '<div class="muted">Your neighbors are busy crafting — events will appear here shortly.</div>'
+      : combined
+          .map(
+            (item) => `
+        <div class="activity-item ${item.fresh ? 'fresh' : ''}">
+          <span class="activity-icon" aria-hidden="true">${item.icon}</span>
+          <div class="activity-body">
+            <div>${escapeHtml(item.text)}</div>
+            <div class="activity-time">${escapeHtml(item.sub)}</div>
+          </div>
+        </div>`,
+          )
+          .join('');
+
+  el('activity-feed-list').innerHTML = html;
+  el('activity-count-label').textContent = `${combined.length} recent`;
+  el('spectator-activity').innerHTML = html;
 }
 
 // ── Stage 2 Landmark Human Chat Drawer (FR-09) ──────────────────────────────────────────────
@@ -481,8 +811,11 @@ function renderResidentPanel(): void {
 async function openLandmarkChat(lm: LandmarkSnapshot): Promise<void> {
   if (!state.resident) return;
   state.activeChatZoneId = lm.landmarkZoneId;
-  el('chat-title').textContent = `${lm.landmarkZoneId} · ${shortLandmarkName(lm.blueprintId)}`;
-  el('chat-coowners').textContent = `Co-owners (${lm.coOwners.length}): ${lm.coOwners.map((o) => o.userId).join(', ')}`;
+  const title = formatLandmarkTitle(lm.landmarkZoneId, lm.blueprintId);
+  el('chat-title').textContent = `${lm.landmarkZoneId} · ${title}`;
+  el('chat-coowners').innerHTML =
+    `<strong>Co-owners:</strong> ` +
+    lm.coOwners.map((o) => `<span class="coowner-chip">${escapeHtml(resolveUserName(o.userId))}</span>`).join('');
   el('chat-drawer').classList.remove('hidden');
 
   await client.joinLandmarkRoom(state.shardId, lm.landmarkZoneId);
@@ -502,10 +835,11 @@ function renderChatMessages(): void {
   container.innerHTML = state.chatMessages
     .map((m) => {
       const mine = m.senderUserId === myUserId;
+      const senderLabel = resolveUserName(m.senderUserId);
       return `
         <div class="chat-msg ${mine ? 'mine' : ''}">
           <div class="chat-msg-head">
-            <strong>${escapeHtml(m.senderUserId)}</strong>
+            <strong>${escapeHtml(senderLabel)}</strong>
             ${
               !mine
                 ? `<span class="chat-mod-btns">
@@ -533,7 +867,7 @@ function renderChatMessages(): void {
         btn.dataset.target!,
         'Reported via Stage 2 chat moderation',
       );
-      showToast(`Reported message from ${btn.dataset.target} to civic moderators.`);
+      showToast(`Reported message from ${resolveUserName(btn.dataset.target!)} to civic moderators.`);
     });
   });
 
@@ -544,17 +878,17 @@ function renderChatMessages(): void {
       await client.muteUser(state.resident.userId, target);
       state.chatMessages = state.chatMessages.filter((x) => x.senderUserId !== target);
       renderChatMessages();
-      showToast(`Muted ${target} in Stage 2 chat.`);
+      showToast(`Muted ${resolveUserName(target)} in chat.`);
     });
   });
 }
 
-// ── Notifications Drawer (FR-11) ────────────────────────────────────────────────────────────
+// ── Notifications Drawer ────────────────────────────────────────────────────────────────────
 
 function renderNotifications(): void {
   const list = el('notif-list');
   if (state.notifications.length === 0) {
-    list.innerHTML = '<div class="muted">No inactivity alerts or waitlist invites yet.</div>';
+    list.innerHTML = '<div class="muted">No civic alerts yet.</div>';
     return;
   }
 
@@ -563,7 +897,7 @@ function renderNotifications(): void {
       (n) => `
       <div class="notif-item ${n.isRead ? '' : 'unread'}" data-nid="${escapeHtml(n.notificationId)}">
         <div class="decision-card-head">
-          <span class="eyebrow">${escapeHtml(n.kind)}</span>
+          <span class="eyebrow">${escapeHtml(formatEnum(n.kind))}</span>
           ${!n.isRead ? '<button class="link-btn" data-mark-read="1">Mark read</button>' : '<span class="muted">Read</span>'}
         </div>
         <div class="decision-card-title">${escapeHtml(n.title)}</div>
@@ -596,7 +930,9 @@ function renderTimelapseControls(): void {
   scrubber.value = String(state.tlIndex);
 
   const kb = ((state.timelapse?.rawBytes ?? 0) / 1024).toFixed(1);
-  el('tl-payload-badge').textContent = `${kb} KB / 250 KB · ${count} events`;
+  // Payload size lives in the Dev drawer only; player bar shows clean event count!
+  el('tl-payload-badge').textContent = `${kb} KB / 250 KB`;
+  el('tl-event-count').textContent = count === 1 ? '1 recent event' : `${count} recent events`;
   el('btn-tl-play').textContent = state.tlPlaying ? '❚❚ Pause' : '▶ Play 24h';
   el('btn-tl-speed').textContent = `${state.tlSpeed}×`;
   el('btn-tl-live').classList.toggle('active', !state.tlPlaying && state.tlIndex >= count);
@@ -613,7 +949,8 @@ function applyTimelapseStep(index: number): void {
   }
 
   const evt = deltas[state.tlIndex];
-  el('tl-event-label').textContent = `Tick ${evt.tickNumber} · ${formatEnum(evt.eventType)}`;
+  const human = humanizeDeltaEvent(evt);
+  el('tl-event-label').textContent = `${human.sub} · ${human.text}`;
 
   if (state.map) {
     try {
@@ -623,16 +960,16 @@ function applyTimelapseStep(index: number): void {
       if (pid) {
         const plot = state.map.plots.find((p) => p.plotId === pid);
         if (plot) {
-          renderer.pulseHighlight(plot.x, plot.y, plot.width, plot.height, `Plot #${pid}: ${formatEnum(evt.eventType)}`);
+          renderer.pulseHighlight(plot.x, plot.y, plot.width, plot.height, human.text);
         }
       } else if (lmId) {
         const lm = state.map.landmarks.find((l) => l.landmarkZoneId === lmId);
         if (lm) {
-          renderer.pulseHighlight(lm.x, lm.y, 10, 10, `${lmId}: ${formatEnum(evt.eventType)}`);
+          renderer.pulseHighlight(lm.x, lm.y, 10, 10, human.text);
         }
       }
     } catch {
-      // Ignore non-JSON payload
+      // ignore non-json
     }
   }
 
@@ -642,7 +979,7 @@ function applyTimelapseStep(index: number): void {
 function toggleTimelapsePlay(): void {
   const deltas = state.timelapse?.deltas ?? [];
   if (deltas.length === 0) {
-    showToast('No timelapse deltas recorded yet.');
+    showToast('No recent neighborhood events to replay yet.');
     return;
   }
 
@@ -678,7 +1015,7 @@ function stopTimelapse(): void {
   renderTimelapseControls();
 }
 
-// ── 3-Minute Behavioral Onboarding Interview Modal (FR-01) ──────────────────────────────────
+// ── 3-Minute Behavioral Onboarding Modal ────────────────────────────────────────────────────
 
 async function openOnboardingModal(preselectedPlotId?: number): Promise<void> {
   state.obStep = 1;
@@ -710,7 +1047,7 @@ function renderOnboardingStep(): void {
         <button type="button" class="choice-card ${state.obSpecialty === s.specialty ? 'selected' : ''}" data-spec="${s.specialty}" ${s.isAvailable ? '' : 'disabled'}>
           <div>
             <strong>${escapeHtml(formatEnum(s.specialty))}</strong>
-            <div class="muted">Produces ${escapeHtml(s.producedResource)} · ${s.occupiedSeats}/${s.maxSeats} seats</div>
+            <div class="muted">Produces ${escapeHtml(formatResourceLabel(s.producedResource))} · ${s.occupiedSeats}/${s.maxSeats} seats</div>
           </div>
           ${s.showScarcityBadge ? '<span class="scarcity-badge">IN DEMAND</span>' : ''}
         </button>`,
@@ -754,7 +1091,7 @@ function renderOnboardingStep(): void {
     const container = el('ob-vacant-plots');
     if (vacantPlots.length === 0) {
       container.innerHTML =
-        '<div class="muted" style="grid-column: 1 / -1">All 50 plots are currently occupied. Submitting will place you atomically on the FIFO Priority Waitlist.</div>';
+        '<div class="muted" style="grid-column: 1 / -1">All 50 homes are occupied. Submitting places you on the Priority Waitlist.</div>';
     } else {
       container.innerHTML = vacantPlots
         .map((p) => {
@@ -781,7 +1118,6 @@ function renderOnboardingStep(): void {
 
 async function enterResidentMode(residentId: string, issuedAccessToken?: string | null): Promise<void> {
   try {
-    // Reconnect cleanly with a verified signed JWT bound to this resident's human identity
     await client.disconnectResidentHub();
     if (issuedAccessToken) {
       client.setAccessToken(issuedAccessToken);
@@ -797,17 +1133,32 @@ async function enterResidentMode(residentId: string, issuedAccessToken?: string 
       }
     }
 
-    await client.connectResidentHub(state.shardId);
+    // Render authenticated Resident UI immediately via JWT REST fast-path, then upgrade to SignalR MessagePack!
+    state.connected = true;
     state.mode = 'resident';
     state.resident = await client.getResidentSnapshot(residentId);
     window.localStorage.setItem('d50_resident_id', residentId);
-    await client.recordCheckin(residentId);
+    renderer.setHomePlot(state.resident.ownedPlotId);
     await refreshResidentState();
     renderTopBar();
-    renderInspector();
-    showToast(`Signed in via JWT + SignalR MessagePack as ${state.resident.displayName}`);
+    renderContextDock();
+
+    // Upgrade to live SignalR MessagePack push channel asynchronously without blocking instant UI render
+    void (async () => {
+      try {
+        await client.connectResidentHub(state.shardId);
+        await client.recordCheckin(residentId);
+        renderTopBar();
+      } catch {
+        // Authenticated HTTP fast-path stays 100% operational even if WebSockets are restricted
+      }
+    })();
+
+    showToast(`Welcome home, ${shortName(state.resident.displayName)}!`);
   } catch (err) {
-    showToast(`Could not enter Resident Mode: ${err instanceof Error ? err.message : String(err)}`);
+    state.connected = false;
+    renderTopBar();
+    showToast(`Could not sign in: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -815,8 +1166,9 @@ async function enterSpectatorMode(): Promise<void> {
   state.mode = 'spectator';
   await client.disconnectResidentHub();
   el('chat-drawer').classList.add('hidden');
+  renderer.setHomePlot(null);
   renderTopBar();
-  renderSpectatorPanel();
+  renderContextDock();
 }
 
 async function refreshResidentState(): Promise<void> {
@@ -829,9 +1181,21 @@ async function refreshResidentState(): Promise<void> {
   state.resident = snap;
   state.escalations = escalations;
   state.notifications = notifs;
-  renderResidentPanel();
-  renderNotifications();
+  renderer.setHomePlot(snap.ownedPlotId);
   renderTopBar();
+  renderContextDock();
+  renderNotifications();
+}
+
+async function refreshDirectory(): Promise<void> {
+  const entries = await client.fetchDirectory(state.shardId);
+  state.directoryByResident.clear();
+  state.directoryByUser.clear();
+  for (const e of entries) {
+    state.directoryByResident.set(e.residentId, e);
+    state.directoryByUser.set(e.userId, e);
+  }
+  renderer.setDirectory(entries);
 }
 
 async function refreshMapAndTimelapse(): Promise<void> {
@@ -841,6 +1205,7 @@ async function refreshMapAndTimelapse(): Promise<void> {
     client.fetchWaitlistCount(state.shardId),
   ]);
 
+  state.connected = true;
   state.map = map;
   state.timelapse = timelapse;
   state.waitlistCount = waitlistCount;
@@ -850,7 +1215,7 @@ async function refreshMapAndTimelapse(): Promise<void> {
 
   renderer.updateSnapshot(map);
   renderTopBar();
-  renderSpectatorPanel();
+  renderContextDock();
   renderTimelapseControls();
 }
 
@@ -867,11 +1232,46 @@ function bindUiEvents(): void {
     el('btn-toggle-covenants').classList.toggle('active', state.showCovenants);
   });
 
+  // Tab bar in unified Resident dock
+  document.querySelectorAll<HTMLButtonElement>('.dock-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setActiveTab((btn.dataset.tab as 'agent' | 'economy' | 'social') ?? 'agent');
+    });
+  });
+
+  // Dev Tools collapsible drawer
+  el('btn-dev-toggle').addEventListener('click', () => {
+    state.devOpen = !state.devOpen;
+    renderTopBar();
+  });
+  el('btn-close-dev').addEventListener('click', () => {
+    state.devOpen = false;
+    renderTopBar();
+  });
+
+  // Docked Inspector navigation & Locate on Map
   el('btn-close-inspector').addEventListener('click', () => {
     state.selected = null;
     renderer.setSelection(null, null);
-    renderInspector();
+    renderContextDock();
   });
+
+  el('btn-inspector-locate').addEventListener('click', () => {
+    if (!state.selected) return;
+    if (state.selected.kind === 'plot' && state.selected.plot) {
+      renderer.panToPlot(state.selected.plot.plotId);
+    } else if (state.selected.kind === 'landmark' && state.selected.landmark) {
+      renderer.panToLandmark(state.selected.landmark.landmarkZoneId);
+    }
+  });
+
+  const locateMyHome = () => {
+    if (!state.resident?.ownedPlotId) return;
+    renderer.setSelection(state.resident.ownedPlotId, null);
+    renderer.panToPlot(state.resident.ownedPlotId);
+  };
+  el('btn-locate-home').addEventListener('click', locateMyHome);
+  el('btn-resident-pill').addEventListener('click', locateMyHome);
 
   el('btn-close-chat').addEventListener('click', () => {
     state.activeChatZoneId = null;
@@ -882,7 +1282,6 @@ function bindUiEvents(): void {
     el('notif-drawer').classList.toggle('hidden');
     renderNotifications();
   });
-
   el('btn-close-notif').addEventListener('click', () => el('notif-drawer').classList.add('hidden'));
 
   el('btn-mode-spectator').addEventListener('click', () => void enterSpectatorMode());
@@ -904,15 +1303,15 @@ function bindUiEvents(): void {
     if (demo) {
       await enterResidentMode(demo.residentId);
     } else {
-      showToast('No demo resident seeded; claim a Founding Seat to begin.');
+      showToast('Claim a Founding Seat to begin.');
     }
   });
 
   el('btn-claim-seat').addEventListener('click', () => void openOnboardingModal());
   el('btn-spectator-claim').addEventListener('click', () => void openOnboardingModal());
+  el('btn-dev-claim-new').addEventListener('click', () => void openOnboardingModal());
   el('btn-close-onboard').addEventListener('click', () => el('onboarding-modal').classList.add('hidden'));
 
-  // Sliders live labels
   el<HTMLInputElement>('ob-noise').addEventListener('input', (e) => {
     el('ob-noise-val').textContent = (e.target as HTMLInputElement).value;
   });
@@ -956,17 +1355,21 @@ function bindUiEvents(): void {
     });
 
     el('onboarding-modal').classList.add('hidden');
+    await refreshDirectory();
     await refreshMapAndTimelapse();
 
     if (admission.seatGranted && admission.assignedResidentId) {
-      showToast(`Welcome to District 50! ${admission.message ?? ''}`);
+      showToast(`Welcome to District 50, ${displayName}!`);
       await enterResidentMode(admission.assignedResidentId, admission.accessToken);
+      if (state.resident?.ownedPlotId) {
+        renderer.panToPlot(state.resident.ownedPlotId);
+      }
     } else {
       showToast(admission.message ?? `Added to Waitlist (#${admission.waitlistPosition ?? 1}).`);
     }
   });
 
-  // Daily steering directive submit (<= 3/day)
+  // Daily steering directive
   el<HTMLFormElement>('directive-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.resident) return;
@@ -979,15 +1382,15 @@ function bindUiEvents(): void {
     feedback.classList.remove('hidden', 'error');
     if (res.succeeded) {
       input.value = '';
-      feedback.textContent = 'Directive stored (< 50 ms). Agent will incorporate on next deliberation.';
+      feedback.textContent = 'Saved! Your agent will follow this on its next turn.';
       await refreshResidentState();
     } else {
       feedback.classList.add('error');
-      feedback.textContent = res.message ?? 'Could not submit directive.';
+      feedback.textContent = res.message ?? 'Could not submit steering note.';
     }
   });
 
-  // Stage 2 human chat send (FR-09)
+  // Stage 2 human chat send
   el<HTMLFormElement>('chat-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.resident || !state.activeChatZoneId) return;
@@ -1007,7 +1410,7 @@ function bindUiEvents(): void {
     }
   });
 
-  // Timelapse controls (FR-08)
+  // Timelapse controls
   el('btn-tl-play').addEventListener('click', toggleTimelapsePlay);
   el('btn-tl-speed').addEventListener('click', () => {
     state.tlSpeed = state.tlSpeed === 1 ? 2 : state.tlSpeed === 2 ? 4 : 1;
@@ -1022,15 +1425,37 @@ function bindUiEvents(): void {
     applyTimelapseStep(Number((e.target as HTMLInputElement).value));
   });
 
-  // Live Playtest Controls (Dev Tempo)
+  // Dev Playtest Controls (inside collapsible Dev drawer)
   el('btn-run-agent-turn').addEventListener('click', async () => {
-    if (!state.resident) return;
+    if (!state.resident) {
+      showToast('Switch to My Home first to run an agent turn.');
+      return;
+    }
     const logEl = el('agent-turn-log');
     try {
       const outcome = await client.runDevAgentTurn(state.shardId, state.resident.residentId);
-      logEl.textContent = `${outcome.actionTaken}: ${outcome.summary}`;
+      logEl.textContent = outcome.summary;
       logEl.classList.remove('hidden', 'error');
       if (!outcome.succeeded) logEl.classList.add('error');
+
+      if (outcome.resourceDeltas) {
+        state.recentDeltas = outcome.resourceDeltas;
+        window.setTimeout(() => {
+          state.recentDeltas = {};
+          renderContextDock();
+        }, 9000);
+      }
+
+      if (outcome.succeeded) {
+        state.localActivity.unshift({
+          id: `local-${Date.now()}`,
+          icon: outcome.actionTaken === 'BARTER_TRADE' ? '🤝' : outcome.actionTaken === 'START_BUILD' ? '🔨' : '✨',
+          text: outcome.summary,
+          sub: formatTickClock(outcome.currentTick),
+          fresh: true,
+        });
+        state.localActivity = state.localActivity.slice(0, 6);
+      }
 
       await refreshMapAndTimelapse();
       await refreshResidentState();
@@ -1038,12 +1463,30 @@ function bindUiEvents(): void {
       if (state.resident.ownedPlotId && state.map) {
         const myPlot = state.map.plots.find((p) => p.plotId === state.resident?.ownedPlotId);
         if (myPlot) {
-          renderer.pulseHighlight(myPlot.x, myPlot.y, myPlot.width, myPlot.height, outcome.actionTaken);
+          renderer.pulseHighlight(myPlot.x, myPlot.y, myPlot.width, myPlot.height, outcome.summary);
         }
       }
       showToast(outcome.summary);
     } catch (err) {
       logEl.textContent = err instanceof Error ? err.message : 'Agent turn failed.';
+      logEl.classList.remove('hidden');
+      logEl.classList.add('error');
+    }
+  });
+
+  el('btn-trigger-llm').addEventListener('click', async () => {
+    if (!state.resident) {
+      showToast('Switch to My Home first to trigger Gemma 4.');
+      return;
+    }
+    const logEl = el('agent-turn-log');
+    try {
+      const res = await client.triggerDeliberation(state.resident.residentId);
+      logEl.textContent = `Queued async ${res.planner ?? 'AI'} turn in ${res.enqueuedMs ?? '--'} ms (non-blocking).`;
+      logEl.classList.remove('hidden', 'error');
+      showToast(`Gemma 4 deliberation queued (${res.enqueuedMs ?? '--'} ms fast path)!`);
+    } catch (err) {
+      logEl.textContent = err instanceof Error ? err.message : 'Could not queue deliberation.';
       logEl.classList.remove('hidden');
       logEl.classList.add('error');
     }
@@ -1059,7 +1502,7 @@ function bindUiEvents(): void {
       if (state.mode === 'resident') {
         await refreshResidentState();
       }
-      showToast(`Fast-forwarded ${label} (+${ticks} world ticks).`);
+      showToast(`Fast-forwarded ${label}.`);
     } catch (err) {
       showToast(`Advance failed: ${err instanceof Error ? err.message : ''}`);
     }
@@ -1075,20 +1518,30 @@ async function bootstrap(): Promise<void> {
   await renderer.init();
   bindUiEvents();
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const initialTab = urlParams.get('tab');
+  setActiveTab(initialTab === 'economy' || initialTab === 'social' ? initialTab : 'agent');
+
   try {
     state.tempo = await client.fetchTempo(state.shardId);
+    await refreshDirectory();
     await refreshMapAndTimelapse();
 
-    // Auto-reconnect previously active resident across refreshes if still seated
     const savedResidentId = window.localStorage.getItem('d50_resident_id');
-    if (savedResidentId && state.map?.plots.some((p) => p.ownerResidentId === savedResidentId)) {
+    if (urlParams.get('demo') === '1') {
+      const demo = await client.fetchDemoResident(state.shardId);
+      if (demo) {
+        await enterResidentMode(demo.residentId);
+      }
+    } else if (savedResidentId && state.map?.plots.some((p) => p.ownerResidentId === savedResidentId)) {
       await enterResidentMode(savedResidentId);
     }
   } catch (err) {
-    showToast(`Connecting to District 50 Silo failed — start District50.Silo on port 5000. (${err instanceof Error ? err.message : ''})`);
+    state.connected = false;
+    renderTopBar();
+    showToast(`Could not connect to District 50 server. (${err instanceof Error ? err.message : ''})`);
   }
 
-  // Spectator CDN polling every 3s (zero Silo WebSocket load — FR-10, ADR-004)
   window.setInterval(() => {
     if (state.mode === 'spectator' && !state.tlPlaying) {
       void refreshMapAndTimelapse();

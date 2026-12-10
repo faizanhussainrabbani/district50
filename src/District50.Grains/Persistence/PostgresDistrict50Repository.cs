@@ -836,7 +836,15 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         const string sql = """
             INSERT INTO world_events_log (shard_id, tick_number, event_type, actor_id, delta_jsonb)
-            VALUES (@ShardId, @TickNumber, @EventType, @ActorId, @DeltaJson::jsonb);
+            VALUES (
+                @ShardId,
+                COALESCE(
+                    (SELECT CASE WHEN @TickNumber > current_tick + 1000 THEN current_tick ELSE @TickNumber END
+                     FROM neighborhoods WHERE shard_id = @ShardId),
+                    @TickNumber),
+                @EventType,
+                @ActorId,
+                @DeltaJson::jsonb);
             """;
 
         await conn.ExecuteAsync(new CommandDefinition(

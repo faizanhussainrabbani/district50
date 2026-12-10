@@ -11,7 +11,9 @@ import {
   HumanEscalation,
   LandmarkChatMessage,
   MapSnapshot,
+  ResidentDirectoryEntry,
   ResidentSnapshot,
+  ServerStackMeta,
   SpecialtyAvailability,
   TempoInfo,
   TimelapseResponse,
@@ -54,15 +56,18 @@ export class District50Client {
   private hub: HubConnection | null = null;
   private accessToken: string | null = null;
   private onLatencySample: (ms: number, op: string) => void;
+  private onStackMeta?: (meta: ServerStackMeta) => void;
   private onMapPush?: (map: MapSnapshot) => void;
   private onLandmarkChatPush?: (msg: LandmarkChatMessage) => void;
 
   constructor(callbacks: {
     onLatencySample: (ms: number, op: string) => void;
+    onStackMeta?: (meta: ServerStackMeta) => void;
     onMapPush?: (map: MapSnapshot) => void;
     onLandmarkChatPush?: (msg: LandmarkChatMessage) => void;
   }) {
     this.onLatencySample = callbacks.onLatencySample;
+    this.onStackMeta = callbacks.onStackMeta;
     this.onMapPush = callbacks.onMapPush;
     this.onLandmarkChatPush = callbacks.onLandmarkChatPush;
   }
@@ -107,7 +112,32 @@ export class District50Client {
     return this.measure('cdn.snapshot', async () => {
       const res = await fetch(`/api/shards/${encodeURIComponent(shardId)}/snapshot`);
       if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
+      if (this.onStackMeta) {
+        this.onStackMeta({
+          storage: res.headers.get('X-District50-Storage') ?? 'InMemory',
+          embeddings: res.headers.get('X-District50-Embeddings') ?? 'deterministic-mock',
+          planner: res.headers.get('X-District50-Planner') ?? 'deterministic-mock',
+        });
+      }
       return normalizeMapSnapshot(await res.json());
+    });
+  }
+
+  async fetchDirectory(shardId: string): Promise<ResidentDirectoryEntry[]> {
+    const res = await fetch(`/api/shards/${encodeURIComponent(shardId)}/directory`);
+    if (!res.ok) return [];
+    return (await res.json()) as ResidentDirectoryEntry[];
+  }
+
+  async triggerDeliberation(residentId: string): Promise<{ succeeded: boolean; enqueuedMs?: number; planner?: string; message?: string }> {
+    return this.measure('http.deliberate', async () => {
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/deliberate`, {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: '{}',
+      });
+      if (!res.ok) throw new Error(`Deliberate HTTP ${res.status}`);
+      return (await res.json()) as { succeeded: boolean; enqueuedMs?: number; planner?: string; message?: string };
     });
   }
 

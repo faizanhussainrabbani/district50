@@ -223,12 +223,28 @@ export interface TempoInfo {
   devPlaytestEnabled: boolean;
 }
 
+export interface ResidentDirectoryEntry {
+  residentId: string;
+  userId: string;
+  displayName: string;
+  plotId: number;
+  specialty: CraftSpecialty;
+  aesthetic: AestheticTag;
+}
+
+export interface ServerStackMeta {
+  storage: string;
+  embeddings: string;
+  planner: string;
+}
+
 export interface AgentTurnOutcome {
   succeeded: boolean;
   actionTaken: string;
   summary: string;
   remainingCivicEnergy: number;
   currentTick: number;
+  resourceDeltas?: Partial<Record<ResourceType, number>> | null;
 }
 
 // ── Normalizers for HTTP JSON (camelCase + string enums) & SignalR MessagePack (PascalCase + numeric enums) ──

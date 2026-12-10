@@ -20,7 +20,8 @@ public sealed record AgentTurnOutcomeDto(
     string ActionTaken,
     string Summary,
     int RemainingCivicEnergy,
-    long CurrentTick);
+    long CurrentTick,
+    IReadOnlyDictionary<ResourceType, int>? ResourceDeltas = null);
 
 public sealed record TempoInfoDto(
     string ShardId,
@@ -157,7 +158,7 @@ public sealed partial class LiveNeighborhoodCoordinator(
                 }
             }
 
-            var bpId = vacantLandmark.LandmarkZoneId == "LM-5" ? "LM_NEIGHBORHOOD_COURT" : "LM_NIGHT_MARKET_HALL";
+            var bpId = SelectDistinctLandmarkBlueprint(vacantLandmark.LandmarkZoneId, map.Landmarks);
             var partnerPlots = map.Plots
                 .Where(p => p.OwnerResidentId is not null && !string.Equals(p.OwnerResidentId, residentId, StringComparison.Ordinal))
                 .Take(3)
@@ -165,6 +166,7 @@ public sealed partial class LiveNeighborhoodCoordinator(
                 .ToArray();
 
             var now = DateTimeOffset.UtcNow;
+            var landmarkTitle = FormatLandmarkName(vacantLandmark.LandmarkZoneId, bpId);
             var card = new HumanEscalationDto(
                 Guid.NewGuid(),
                 shardId,
@@ -173,8 +175,8 @@ public sealed partial class LiveNeighborhoodCoordinator(
                 EscalationCardType.LandmarkRatify,
                 JsonSerializer.Serialize(new
                 {
-                    title = $"Co-Own {vacantLandmark.LandmarkZoneId} ({bpId.Replace("LM_", string.Empty, StringComparison.Ordinal).Replace('_', ' ')})",
-                    summary = $"Your agent sparked Stage 1 rapport with 3 neighbors across distinct specialties to co-own {vacantLandmark.LandmarkZoneId}. Approve to break ground & unlock private Stage 2 human chat upon completion!",
+                    title = $"Co-Own {vacantLandmark.LandmarkZoneId} · {landmarkTitle}",
+                    summary = $"{ShortName(resident.DisplayName)} teamed up with 3 neighbors across distinct crafts to build {landmarkTitle}. Approve to break ground and unlock private human chat once finished.",
                     landmarkZoneId = vacantLandmark.LandmarkZoneId,
                     blueprintId = bpId,
                     partnerResidentIds = partnerPlots,
@@ -189,7 +191,7 @@ public sealed partial class LiveNeighborhoodCoordinator(
             return new AgentTurnOutcomeDto(
                 true,
                 "PITCH_LANDMARK",
-                $"Queued a Human Decision Card to co-own {vacantLandmark.LandmarkZoneId}! Click Approve in your Decision Cards to start construction.",
+                $"{ShortName(resident.DisplayName)} pitched {landmarkTitle} ({vacantLandmark.LandmarkZoneId}) — review your Decision Cards to approve.",
                 updatedRes.CivicEnergy,
                 map.CurrentTick);
         }
@@ -228,12 +230,14 @@ public sealed partial class LiveNeighborhoodCoordinator(
                             var updatedMap = await RefreshMapAfterMutationAsync(shardId, ct);
                             var updatedRes = await resGrain.GetSnapshotAsync();
                             var etaMin = (targetBp.BuildTicks * neighborhoodOptions.TickIntervalSeconds) / 60.0;
+                            var spentDeltas = effectiveCost.ToDictionary(kvp => kvp.Key, kvp => -kvp.Value);
                             return new AgentTurnOutcomeDto(
                                 true,
                                 "START_BUILD",
-                                $"Broke ground on {targetBp.Id} (Tier {targetBp.Tier}) at Plot #{ownedPlot.PlotId}! Completes in {targetBp.BuildTicks} ticks (~{etaMin:0.#} min).",
+                                $"{ShortName(resident.DisplayName)} broke ground on {FormatBlueprintLabel(targetBp.Id)} (Tier {targetBp.Tier}) at Plot #{ownedPlot.PlotId} (~{etaMin:0.#} min).",
                                 updatedRes.CivicEnergy,
-                                updatedMap.CurrentTick);
+                                updatedMap.CurrentTick,
+                                spentDeltas);
                         }
 
                         await resGrain.RefundEscrowAsync(buildEscrowId);
@@ -262,8 +266,8 @@ public sealed partial class LiveNeighborhoodCoordinator(
             true,
             "IDLE_SCOUT",
             ownedPlot is { BuildProgress: > 0.0 and < 1.0 }
-                ? $"Plot #{ownedPlot.PlotId} construction is at {Math.Round(ownedPlot.BuildProgress * 100)}% — advance ticks or watch the 15s live clock finish your build!"
-                : "Scouted nearby streets and checked neighbor inventories.",
+                ? $"Plot #{ownedPlot.PlotId} construction is at {Math.Round(ownedPlot.BuildProgress * 100)}% — finishing shortly."
+                : $"{ShortName(resident.DisplayName)} strolled the avenues checking neighbor inventories.",
             resident.CivicEnergy,
             map.CurrentTick);
     }
@@ -523,12 +527,19 @@ public sealed partial class LiveNeighborhoodCoordinator(
             {
                 var updatedRes = await resGrain.GetSnapshotAsync();
                 await cacheStore.EvictByTagAsync("spectator-snapshots", ct);
+                await cacheStore.EvictByTagAsync("spectator-timelapse", ct);
+                var deltas = new Dictionary<ResourceType, int>
+                {
+                    [offerResource] = -qty,
+                    [requestResource] = qty
+                };
                 return new AgentTurnOutcomeDto(
                     true,
                     "BARTER_TRADE",
-                    $"Atomic escrow trade ratified with {partnerSnap.DisplayName}: -{qty} {offerResource} → +{qty} {requestResource}!",
+                    $"{ShortName(resident.DisplayName)} traded {qty} {FormatResourceName(offerResource)} to {ShortName(partnerSnap.DisplayName)} for {qty} {FormatResourceName(requestResource)}.",
                     updatedRes.CivicEnergy,
-                    map.CurrentTick);
+                    map.CurrentTick,
+                    deltas);
             }
         }
 
@@ -573,6 +584,75 @@ public sealed partial class LiveNeighborhoodCoordinator(
             b => b.Tier == targetTier
               && (activeCov is null || ZoningCovenantValidator.CheckResidentialCompliance(b, activeCov, plot.GrandfatheredCovenantId, false).Succeeded));
     }
+
+    private static string SelectDistinctLandmarkBlueprint(string zoneId, IReadOnlyList<LandmarkSnapshotDto> landmarks)
+    {
+        var preferredByZone = zoneId switch
+        {
+            "LM-1" => "LM_CORNER_CAFE",
+            "LM-2" => "LM_BOTANICAL_CONSERVATORY",
+            "LM-3" => "LM_ROOFTOP_CINEMA",
+            "LM-4" => "LM_MUSIC_PAVILION",
+            "LM-5" => "LM_NEIGHBORHOOD_COURT",
+            "LM-6" => "LM_NIGHT_MARKET_HALL",
+            "LM-7" => "LM_BOTANICAL_CONSERVATORY",
+            "LM-8" => "LM_CORNER_CAFE",
+            _ => "LM_NIGHT_MARKET_HALL"
+        };
+
+        var used = landmarks
+            .Where(l => !string.IsNullOrWhiteSpace(l.BlueprintId))
+            .Select(l => l.BlueprintId!)
+            .ToHashSet(StringComparer.Ordinal);
+
+        if (!used.Contains(preferredByZone))
+        {
+            return preferredByZone;
+        }
+
+        var unused = BlueprintCatalog.LandmarkBlueprints.FirstOrDefault(b => !used.Contains(b.Id));
+        return unused?.Id ?? preferredByZone;
+    }
+
+    private static string ShortName(string displayName)
+    {
+        var hashIdx = displayName.IndexOf('#', StringComparison.Ordinal);
+        return hashIdx > 1 ? displayName[..hashIdx].Trim() : displayName.Trim();
+    }
+
+    private static string FormatResourceName(ResourceType res) => res switch
+    {
+        ResourceType.Timber => "Timber",
+        ResourceType.Stone => "Stone",
+        ResourceType.Flora => "Flora",
+        ResourceType.Acoustics => "Acoustics",
+        ResourceType.TransitKit => "Transit",
+        _ => res.ToString()
+    };
+
+    private static string FormatBlueprintLabel(string blueprintId) =>
+        string.Join(' ', blueprintId
+            .Replace("RES_T1_", string.Empty, StringComparison.Ordinal)
+            .Replace("RES_T2_", string.Empty, StringComparison.Ordinal)
+            .Replace("RES_T3_", string.Empty, StringComparison.Ordinal)
+            .Split('_', StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => char.ToUpperInvariant(w[0]) + w[1..].ToLowerInvariant()));
+
+    private static string FormatLandmarkName(string zoneId, string blueprintId) => zoneId switch
+    {
+        "LM-7" => "North Park Pavilion",
+        "LM-8" => "South Waterfront Pier",
+        _ => blueprintId switch
+        {
+            "LM_CORNER_CAFE" => "Corner Café",
+            "LM_BOTANICAL_CONSERVATORY" => "Botanical Conservatory",
+            "LM_ROOFTOP_CINEMA" => "Rooftop Cinema",
+            "LM_MUSIC_PAVILION" => "Music Pavilion",
+            "LM_NEIGHBORHOOD_COURT" => "Neighborhood Court",
+            "LM_NIGHT_MARKET_HALL" => "Night Market Hall",
+            _ => blueprintId
+        }
+    };
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Live tempo broadcast cycle encountered a transient error; retrying next tick.")]
     private static partial void LogLiveLoopError(ILogger logger, Exception ex);
