@@ -221,6 +221,12 @@ export interface TempoInfo {
   tickIntervalSeconds: number;
   inGameDayRealMinutes: number;
   devPlaytestEnabled: boolean;
+  hideDevControlsInUi?: boolean;
+  scriptedDilemmasEnabled?: boolean;
+  waveId?: string;
+  allowedPlotIds?: number[] | null;
+  maxSeatsPerSpecialty?: number;
+  cpRefillUtcHour?: number;
 }
 
 export interface ResidentDirectoryEntry {

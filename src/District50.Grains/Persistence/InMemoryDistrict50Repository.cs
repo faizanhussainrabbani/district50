@@ -121,6 +121,29 @@ internal sealed class InMemoryDistrict50Repository : IDistrict50Repository
         return Task.CompletedTask;
     }
 
+    public Task<bool> TrySaveIntermediatePlotProgressAsync(PlotSnapshotDto plot, CancellationToken ct = default)
+    {
+        lock (_plotClaimLock)
+        {
+            if (!_plots.TryGetValue((plot.ShardId, plot.PlotId), out var current))
+            {
+                return Task.FromResult(false);
+            }
+
+            if (current.Tier != plot.Tier
+                || !string.Equals(current.OwnerResidentId, plot.OwnerResidentId, StringComparison.Ordinal)
+                || !string.Equals(current.BlueprintId, plot.BlueprintId, StringComparison.Ordinal)
+                || current.BuildProgress >= 1.0
+                || current.BuildProgress >= plot.BuildProgress)
+            {
+                return Task.FromResult(false);
+            }
+
+            _plots[(plot.ShardId, plot.PlotId)] = current with { BuildProgress = plot.BuildProgress };
+            return Task.FromResult(true);
+        }
+    }
+
     public Task<IReadOnlyList<RoadSegmentDto>> GetAllRoadsAsync(string shardId, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<RoadSegmentDto>>(
             _roads.Values.Where(r => r.ShardId == shardId).OrderBy(r => r.RoadSegmentId, StringComparer.Ordinal).ToArray());

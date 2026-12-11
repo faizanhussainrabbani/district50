@@ -245,6 +245,23 @@ export class District50Client {
     return (await res.json()) as TempoInfo;
   }
 
+  async sendHeartbeat(residentId: string, sessionId: string): Promise<string | null> {
+    if (!this.accessToken) return null;
+    try {
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/heartbeat`, {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sessionId }),
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json()) as { sessionId?: string };
+      return typeof payload.sessionId === 'string' && payload.sessionId.length > 0 ? payload.sessionId : null;
+    } catch {
+      // Non-fatal telemetry heartbeat
+      return null;
+    }
+  }
+
   async runDevAgentTurn(shardId: string, residentId: string): Promise<AgentTurnOutcome> {
     return this.measure('dev.agent_turn', async () => {
       const res = await fetch(

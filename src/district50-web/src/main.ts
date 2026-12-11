@@ -132,6 +132,57 @@ const state: AppState = {
   obPlotId: null,
 };
 
+function createSessionUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  // RFC 4122 version 4 UUID (8-4-4-4-12) — valid for .NET Guid deserialization even over plain HTTP LAN IPs
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+let playtestSessionId = createSessionUuid();
+let playtestSessionResidentId: string | null = null;
+
+function formatCpRefillLabel(): string {
+  const hour = Math.max(0, Math.min(23, Math.trunc(state.tempo?.cpRefillUtcHour ?? 0)));
+  return `${String(hour).padStart(2, '0')}:00 UTC`;
+}
+
+async function emitPlaytestHeartbeat(residentId: string): Promise<void> {
+  if (playtestSessionResidentId !== residentId) {
+    playtestSessionId = createSessionUuid();
+    playtestSessionResidentId = residentId;
+  }
+  const confirmedId = await client.sendHeartbeat(residentId, playtestSessionId);
+  if (confirmedId && playtestSessionResidentId === residentId) {
+    playtestSessionId = confirmedId;
+  }
+}
+
+function isDevUiVisible(): boolean {
+  return Boolean(state.tempo?.devPlaytestEnabled && !state.tempo?.hideDevControlsInUi);
+}
+
+function isScriptedDilemmasEnabled(): boolean {
+  return state.tempo?.scriptedDilemmasEnabled !== false;
+}
+
+function isPlotOpenForWave(plotId: number): boolean {
+  const allowed = state.tempo?.allowedPlotIds;
+  return !allowed || allowed.length === 0 || allowed.includes(plotId);
+}
+
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Missing DOM element #${id}`);
@@ -449,8 +500,18 @@ function renderTopBar(): void {
         : '24h/day · 15m';
   }
 
-  el('dev-drawer').classList.toggle('hidden', !state.devOpen);
-  el('btn-dev-toggle').classList.toggle('active', state.devOpen);
+  const devUiAllowed = isDevUiVisible();
+  if (!devUiAllowed) {
+    state.devOpen = false;
+  }
+  el('btn-dev-toggle').classList.toggle('hidden', !devUiAllowed);
+  el('dev-drawer').classList.toggle('hidden', !devUiAllowed || !state.devOpen);
+  el('btn-dev-toggle').classList.toggle('active', devUiAllowed && state.devOpen);
+  el('btn-draw-dilemma').classList.toggle('hidden', !isScriptedDilemmasEnabled());
+  const guideRefillEl = document.getElementById('guide-cp-refill');
+  if (guideRefillEl) {
+    guideRefillEl.textContent = formatCpRefillLabel();
+  }
 
   const unread = state.notifications.filter((n) => !n.isRead).length;
   const badge = el('notif-badge');
@@ -632,6 +693,7 @@ function openPlotShowcase(plot: PlotSnapshot): void {
   const ownerLabel = ownerEntry ? ownerEntry.displayName : resolveResidentName(plot.ownerResidentId, true);
   const covenant = state.map?.activeCovenants.find((c) => c.plotIds.includes(plot.plotId));
   const isVacant = !plot.ownerResidentId;
+  const isWaveOpen = isPlotOpenForWave(plot.plotId);
   const daylight = getDaylightPhase();
 
   const stage = el<HTMLDivElement>('showcase-stage');
@@ -644,25 +706,35 @@ function openPlotShowcase(plot: PlotSnapshot): void {
   const tierPill = el('showcase-tier-pill');
   tierPill.className = `house-pill-tl ${isVacant ? 'vacant' : ''}`;
   tierPill.textContent = isVacant
-    ? 'Open Plot'
+    ? isWaveOpen
+      ? 'Open Plot'
+      : 'Reserved · Founding 50'
     : plot.buildProgress < 1
       ? `Tier ${plot.tier} · ${Math.round(plot.buildProgress * 100)}% Built`
       : `Tier ${plot.tier} · Completed`;
 
   el('showcase-style-pill').textContent = isVacant
-    ? '7×7 Buildable Lot'
+    ? isWaveOpen
+      ? '7×7 Buildable Lot'
+      : 'Future Wave Lot'
     : formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER');
 
   el('showcase-eyebrow').textContent = `PLOT #${String(plot.plotId).padStart(2, '0')} · GRID (${plot.x}, ${plot.y})`;
-  el('showcase-title').textContent = isVacant ? `Vacant Plot #${String(plot.plotId).padStart(2, '0')}` : ownerLabel;
+  el('showcase-title').textContent = isVacant
+    ? isWaveOpen
+      ? `Vacant Plot #${String(plot.plotId).padStart(2, '0')}`
+      : `Reserved · Founding 50 (#${String(plot.plotId).padStart(2, '0')})`
+    : ownerLabel;
   el('showcase-subtitle').textContent = isVacant
-    ? 'A sunlit 7×7 corner in District 50 ready for your autonomous resident and workshop.'
+    ? isWaveOpen
+      ? 'A sunlit 7×7 corner in District 50 ready for your autonomous resident and workshop.'
+      : 'Reserved for an upcoming Founding 50 wave while the opening cluster settles in.'
     : `${formatBlueprintLabel(plot.blueprintId)} in ${covenant?.districtName ?? 'Open Neighborhood'}.`;
 
   const metricsEl = el('showcase-metrics');
   metricsEl.innerHTML = isVacant
     ? `
-      <div class="showcase-metric"><span>Status</span><strong>Available Now</strong></div>
+      <div class="showcase-metric"><span>Status</span><strong>${isWaveOpen ? 'Available Now' : 'Reserved · Founding 50'}</strong></div>
       <div class="showcase-metric"><span>District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Street')}</strong></div>
       <div class="showcase-metric"><span>Footprint</span><strong>7 × 7 Tiles</strong></div>
       <div class="showcase-metric"><span>Founding Cohort</span><strong>${state.map?.occupiedSeats ?? 0} / ${state.map?.maxSeats ?? 50} Homes</strong></div>
@@ -686,15 +758,17 @@ function openPlotShowcase(plot: PlotSnapshot): void {
   const actionsEl = el('showcase-actions');
   if (isVacant) {
     actionsEl.innerHTML = `
-      <button type="button" id="btn-sc-claim" class="btn btn-primary btn-sm">Claim Plot #${plot.plotId}</button>
+      ${isWaveOpen ? `<button type="button" id="btn-sc-claim" class="btn btn-primary btn-sm">Claim Plot #${plot.plotId}</button>` : ''}
       <button type="button" id="btn-sc-locate" class="btn btn-ghost btn-sm">⌖ Center on Map</button>
     `;
-    el('btn-sc-claim').addEventListener('click', () => {
-      closeHouseShowcase();
-      void openOnboardingModal(plot.plotId);
-    });
+    if (isWaveOpen) {
+      el('btn-sc-claim').addEventListener('click', () => {
+        closeHouseShowcase();
+        void openOnboardingModal(plot.plotId);
+      });
+    }
   } else {
-    const canSwitch = state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId;
+    const canSwitch = isDevUiVisible() && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId;
     actionsEl.innerHTML = `
       <button type="button" id="btn-sc-locate" class="btn btn-secondary btn-sm">⌖ Center on Map</button>
       ${canSwitch ? `<button type="button" id="btn-sc-switch" class="btn btn-ghost btn-sm">Switch to ${escapeHtml(shortName(ownerLabel))}</button>` : ''}
@@ -801,14 +875,21 @@ function renderPlotInspector(plot: PlotSnapshot): void {
 
   const covenant = state.map?.activeCovenants.find((c) => c.plotIds.includes(plot.plotId));
   const isVacant = !plot.ownerResidentId;
+  const isWaveOpen = isPlotOpenForWave(plot.plotId);
   const miniatureUrl = getPlotMiniature(plot);
   const daylight = getDaylightPhase();
   const topPillText = isVacant
-    ? 'Open Plot'
+    ? isWaveOpen
+      ? 'Open Plot'
+      : 'Reserved · Founding 50'
     : plot.buildProgress < 1
       ? `Tier ${plot.tier} · ${Math.round(plot.buildProgress * 100)}%`
       : `Tier ${plot.tier} · Built`;
-  const bottomPillText = isVacant ? '7×7 Buildable Lot' : formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER');
+  const bottomPillText = isVacant
+    ? isWaveOpen
+      ? '7×7 Buildable Lot'
+      : 'Reserved for Upcoming Wave'
+    : formatEnum(plot.aesthetic ?? 'MINIMALIST_TIMBER');
 
   const heroHtml = `
     <div id="inspector-hero-stage" class="house-hero-stage" data-time="${daylight}" title="Click for close-up view">
@@ -823,17 +904,25 @@ function renderPlotInspector(plot: PlotSnapshot): void {
   if (isVacant) {
     body.innerHTML = `
       ${heroHtml}
-      <p class="muted">This 7×7 sunlit residential plot is open for a Founding 50 resident.</p>
-      <div class="kv-row"><span>Status</span><strong>Open Plot</strong></div>
+      <p class="muted">${
+        isWaveOpen
+          ? 'This 7×7 sunlit residential plot is open for a Founding 50 resident.'
+          : 'Reserved · Founding 50 — held for upcoming neighborhood waves so the active street stays cozy and close-knit.'
+      }</p>
+      <div class="kv-row"><span>Status</span><strong>${isWaveOpen ? 'Open Plot' : 'Reserved · Founding 50'}</strong></div>
       <div class="kv-row"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'Open Neighborhood')}</strong></div>
-      <div style="margin-top: 14px">
-        <button id="btn-inspect-claim" class="btn btn-primary" style="width: 100%">Claim Plot #${plot.plotId}</button>
-      </div>
+      ${
+        isWaveOpen
+          ? `<div style="margin-top: 14px"><button id="btn-inspect-claim" class="btn btn-primary" style="width: 100%">Claim Plot #${plot.plotId}</button></div>`
+          : ''
+      }
     `;
     const stageEl = el<HTMLDivElement>('inspector-hero-stage');
     attachMiniatureTilt(stageEl, el<HTMLImageElement>('inspector-hero-img'), 1.0);
     stageEl.addEventListener('click', () => openPlotShowcase(plot));
-    el('btn-inspect-claim').addEventListener('click', () => openOnboardingModal(plot.plotId));
+    if (isWaveOpen) {
+      el('btn-inspect-claim').addEventListener('click', () => openOnboardingModal(plot.plotId));
+    }
     return;
   }
 
@@ -848,7 +937,7 @@ function renderPlotInspector(plot: PlotSnapshot): void {
     <div class="kv-row"><span>Zoning District</span><strong>${escapeHtml(covenant?.districtName ?? 'None')}</strong></div>
     ${plot.grandfatheredCovenantId ? '<div class="inline-feedback" style="margin-top:8px">Grandfathered under active district covenant.</div>' : ''}
     ${
-      state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId
+      isDevUiVisible() && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId
         ? `<div style="margin-top: 14px"><button id="btn-play-as-owner" class="btn btn-secondary" style="width:100%">Switch to ${escapeHtml(shortName(ownerLabel))}</button></div>`
         : ''
     }
@@ -858,7 +947,7 @@ function renderPlotInspector(plot: PlotSnapshot): void {
   attachMiniatureTilt(stageEl, el<HTMLImageElement>('inspector-hero-img'), 1.0);
   stageEl.addEventListener('click', () => openPlotShowcase(plot));
 
-  if (state.tempo?.devPlaytestEnabled && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId) {
+  if (isDevUiVisible() && plot.ownerResidentId && state.resident?.residentId !== plot.ownerResidentId) {
     const ownerId = plot.ownerResidentId;
     el('btn-play-as-owner').addEventListener('click', () => {
       state.selected = null;
@@ -925,6 +1014,12 @@ function renderResidentPanel(): void {
   el('res-name').textContent = shortName(res.displayName);
   el('res-plot-label').textContent = `Plot #${res.ownedPlotId ?? '--'}`;
   el('res-cp-val').textContent = `${res.civicEnergy}/10`;
+  const refillLabel = formatCpRefillLabel();
+  el('res-cp-chip').title = `Daily Civic Energy (refills at ${refillLabel})`;
+  const econRefillEl = document.getElementById('econ-cp-refill');
+  if (econRefillEl) {
+    econRefillEl.textContent = `10 CP/day · Refills at ${refillLabel}`;
+  }
   el('res-specialty-tag').textContent = formatEnum(res.specialty);
   el('res-aesthetic-tag').textContent = formatEnum(res.aesthetic);
   el('res-status-tag').textContent = formatEnum(res.status);
@@ -1102,7 +1197,7 @@ function renderResidentPanel(): void {
     canBarter
       ? `Offer <strong>${swapQty} ${ownMeta.label}</strong> (you have ${ownAvail}) for a neighbor's surplus:`
       : res.civicEnergy < 1
-        ? `0 / 10 Civic Energy remaining today — refills at 00:00 UTC.`
+        ? `0 / 10 Civic Energy remaining today — refills at ${refillLabel}.`
         : `Need at least 2 ${ownMeta.label} to offer a barter swap.`;
 
   const barterBtnsEl = el('quick-barter-btns');
@@ -1641,6 +1736,14 @@ function renderOnboardingStep(): void {
   el('btn-ob-submit').classList.toggle('hidden', state.obStep !== 4);
 
   if (state.obStep === 2) {
+    const selectedSpec = state.specialties.find((s) => s.specialty === state.obSpecialty);
+    if (!selectedSpec || !selectedSpec.isAvailable) {
+      const firstOpen = state.specialties.find((s) => s.isAvailable);
+      if (firstOpen) {
+        state.obSpecialty = firstOpen.specialty;
+      }
+    }
+
     const grid = el('ob-specialty-grid');
     grid.innerHTML = state.specialties
       .map(
@@ -1687,15 +1790,18 @@ function renderOnboardingStep(): void {
   }
 
   if (state.obStep === 4) {
-    const vacantPlots = state.map?.plots.filter((p) => !p.ownerResidentId) ?? [];
-    if (state.obPlotId === null && vacantPlots.length > 0) {
+    const vacantPlots = state.map?.plots.filter((p) => !p.ownerResidentId && isPlotOpenForWave(p.plotId)) ?? [];
+    if ((state.obPlotId === null || !vacantPlots.some((p) => p.plotId === state.obPlotId)) && vacantPlots.length > 0) {
       state.obPlotId = vacantPlots[0].plotId;
     }
 
     const container = el('ob-vacant-plots');
     if (vacantPlots.length === 0) {
-      container.innerHTML =
-        '<div class="muted" style="grid-column: 1 / -1">All 50 homes are occupied. Submitting places you on the Priority Waitlist.</div>';
+      const hasWaveFilter = Boolean(state.tempo?.allowedPlotIds && state.tempo.allowedPlotIds.length > 0);
+      const waveTag = state.tempo?.waveId ? ` (${escapeHtml(state.tempo.waveId)})` : '';
+      container.innerHTML = hasWaveFilter
+        ? `<div class="muted" style="grid-column: 1 / -1">All open seats in this wave${waveTag} are currently claimed. Submitting places you on the Priority Waitlist.</div>`
+        : '<div class="muted" style="grid-column: 1 / -1">All 50 homes are occupied. Submitting places you on the Priority Waitlist.</div>';
     } else {
       container.innerHTML = vacantPlots
         .map((p) => {
@@ -1745,10 +1851,12 @@ async function enterResidentMode(residentId: string, issuedAccessToken?: string 
     renderer.setHomePlot(state.resident.ownedPlotId);
     await refreshResidentState();
 
-    // Keep mature neighborhoods engaging: automatically draw a fresh civic dilemma if 0 pending
-    if (state.escalations.length === 0) {
+    // Only draw canned rotating dilemmas when explicitly enabled (disabled in playtest waves per B2)
+    if (state.escalations.length === 0 && isScriptedDilemmasEnabled()) {
       state.escalations = await client.ensureFreshDilemma(residentId, false);
     }
+
+    void emitPlaytestHeartbeat(residentId);
 
     renderTopBar();
     renderContextDock();
@@ -1972,7 +2080,7 @@ function bindUiEvents(): void {
     el('gazette-modal').classList.add('hidden');
     state.selected = null;
     setActiveTab('agent');
-    if (state.resident && state.escalations.length === 0) {
+    if (state.resident && state.escalations.length === 0 && isScriptedDilemmasEnabled()) {
       state.escalations = await client.ensureFreshDilemma(state.resident.residentId, false);
     }
     renderContextDock();
@@ -2359,6 +2467,18 @@ async function bootstrap(): Promise<void> {
           openLandmarkShowcase(targetLm);
         }
       }
+    } else if (state.map) {
+      // N1 Sparse-map framing: focus camera on resident's home, active small-wave cluster, or first open wave plot
+      const focusPlotId =
+        state.resident?.ownedPlotId ??
+        (state.map.occupiedSeats > 0 && state.map.occupiedSeats <= 15
+          ? state.map.plots.find((p) => p.ownerResidentId)?.plotId
+          : state.tempo?.allowedPlotIds && state.tempo.allowedPlotIds.length > 0
+            ? state.tempo.allowedPlotIds[0]
+            : null);
+      if (focusPlotId) {
+        renderer.panToPlot(focusPlotId);
+      }
     }
   } catch (err) {
     state.connected = false;
@@ -2366,7 +2486,14 @@ async function bootstrap(): Promise<void> {
     showToast(`Could not connect to District 50 server. (${err instanceof Error ? err.message : ''})`);
   }
 
-  // Gentle living-world ambient neighbor chatter & visual trade arcs every 13s so the town feels alive
+  // Client visibility heartbeat every 30s for playtest check-in telemetry (Playtest Plan §8)
+  window.setInterval(() => {
+    if (state.mode === 'resident' && state.resident && document.visibilityState === 'visible') {
+      void emitPlaytestHeartbeat(state.resident.residentId);
+    }
+  }, 30000);
+
+  // Gentle living-world ambient neighbor chatter ONLY in demo/scripted mode (never inject fake chatter in real playtests!)
   let ambientIdx = 0;
   const ambientLines = [
     'Fresh Timber planks stacked — anyone trading Flora today?',
@@ -2376,7 +2503,7 @@ async function bootstrap(): Promise<void> {
     'Anyone backing the Night Market acoustic salon?',
   ];
   window.setInterval(() => {
-    if (!state.map || state.tlPlaying) return;
+    if (!state.map || state.tlPlaying || !isScriptedDilemmasEnabled()) return;
     const claimed = state.map.plots.filter((p) => p.ownerResidentId);
     if (claimed.length >= 2) {
       const speakerPlot = claimed[ambientIdx % claimed.length];

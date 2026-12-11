@@ -372,8 +372,14 @@ public enum NotificationKind
     [JsonStringEnumMemberName("DECISION_CARD_PENDING")]
     DecisionCardPending,
 
+    [JsonStringEnumMemberName("LANDMARK_RATIFIED")]
+    LandmarkRatified,
+
     [JsonStringEnumMemberName("LANDMARK_COMPLETED")]
-    LandmarkCompleted
+    LandmarkCompleted,
+
+    [JsonStringEnumMemberName("CHAT_MESSAGE")]
+    ChatMessage
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<ShardTempoPreset>))]

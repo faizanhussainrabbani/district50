@@ -234,14 +234,29 @@ public sealed class OrleansGrainsIntegrationTests : IAsyncLifetime
     public async Task LandmarkStage2HumanChat_PermitsVerifiedCoOwnersAndBlocksOutsiders()
     {
         var shardId = $"shard-lm-{Guid.NewGuid():N}"[..20];
+        var waitlist = _cluster.GrainFactory.GetGrain<IWaitlistGrain>(shardId);
+        var r1 = (await waitlist.TryClaimOrEnqueueAsync("human-1", "Human One", CraftSpecialty.Timbercraft, AestheticTag.MinimalistTimber, 1)).AssignedResidentId!;
+        var r2 = (await waitlist.TryClaimOrEnqueueAsync("human-2", "Human Two", CraftSpecialty.Masonry, AestheticTag.NeoBrutalist, 2)).AssignedResidentId!;
+        var r3 = (await waitlist.TryClaimOrEnqueueAsync("human-3", "Human Three", CraftSpecialty.AcousticsVenues, AestheticTag.RetroNeon, 3)).AssignedResidentId!;
+
         var lmKey = ShardKeys.LandmarkKey(shardId, "LM-1");
         var landmark = _cluster.GrainFactory.GetGrain<ILandmarkGrain>(lmKey);
 
+        // Fail-closed: unknown resident IDs are rejected rather than bypassing specialty diversity
+        var unknownOwnerRes = await landmark.BeginConstructionAsync("LM_CORNER_CAFE",
+        [
+            new(r1, "human-1", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
+            new(r2, "human-2", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
+            new("res-ghost-unknown", "human-ghost", LandmarkRole.CoOwner, DateTimeOffset.UtcNow)
+        ]);
+        Assert.False(unknownOwnerRes.Succeeded);
+        Assert.Equal("RESIDENT_NOT_FOUND", unknownOwnerRes.ErrorCode);
+
         var coOwners = new LandmarkCoOwnerDto[]
         {
-            new("res-1", "human-1", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
-            new("res-2", "human-2", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
-            new("res-3", "human-3", LandmarkRole.CoOwner, DateTimeOffset.UtcNow)
+            new(r1, "human-1", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
+            new(r2, "human-2", LandmarkRole.CoOwner, DateTimeOffset.UtcNow),
+            new(r3, "human-3", LandmarkRole.CoOwner, DateTimeOffset.UtcNow)
         };
 
         // Pre-completion chat rejected

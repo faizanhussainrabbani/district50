@@ -21,6 +21,7 @@ internal sealed class ResidentAgentGrain(
     Tier2WriteBehindChannel tier2Channel,
     ISimulationClock clock,
     InferenceOptions inferenceOptions,
+    NeighborhoodOptions neighborhoodOptions,
     IUserNotificationSink notifications,
     ILogger<ResidentAgentGrain> logger) : Grain, IResidentAgentGrain
 {
@@ -58,7 +59,8 @@ internal sealed class ResidentAgentGrain(
             _highestWarningDaySent = stored.HighestWarningDaySent;
             _outgoingProposalsToday = stored.OutgoingProposalsToday;
             _recapsRunToday = stored.RecapsRunToday;
-            _lastQuotaResetRealDayUtc = DateOnly.FromDateTime(clock.RealWallClockUtc.UtcDateTime);
+            _lastQuotaResetRealDayUtc = stored.LastQuotaResetRealDayUtc
+                ?? GetQuotaDay(clock.RealWallClockUtc, neighborhoodOptions.CpRefillUtcHour);
 
             _activeEscrows.Clear();
             foreach (var (pid, bundle) in stored.ActiveProposalEscrows)
@@ -134,7 +136,7 @@ internal sealed class ResidentAgentGrain(
             _directives.Add(standingDirective);
         }
 
-        _lastQuotaResetRealDayUtc = DateOnly.FromDateTime(clock.RealWallClockUtc.UtcDateTime);
+        _lastQuotaResetRealDayUtc = GetQuotaDay(clock.RealWallClockUtc, neighborhoodOptions.CpRefillUtcHour);
         _snapshot = new ResidentSnapshotDto(
             this.GetPrimaryKeyString(),
             userId,
@@ -239,18 +241,9 @@ internal sealed class ResidentAgentGrain(
         _escalations[escalationId] = updated;
         await repository.SaveEscalationAsync(updated, resolutionJson);
 
-        if (existing.ProposalId.HasValue)
-        {
-            var voteChoice = decision switch
-            {
-                EscalationStatus.Approved => VoteChoice.Approve,
-                EscalationStatus.Countered => VoteChoice.CounterAmend,
-                _ => VoteChoice.Veto
-            };
-
-            var proposalGrain = GrainFactory.GetGrain<IProposalGrain>(existing.ProposalId.Value);
-            await proposalGrain.RecordHumanRatificationAsync(_snapshot.ResidentId, voteChoice, resolutionJson);
-        }
+        // NOTE (ADR-001): Do NOT await IProposalGrain.RecordHumanRatificationAsync from inside IResidentAgentGrain,
+        // because IProposalGrain calls back into IResidentAgentGrain.CommitEscrowAsync / RefundEscrowAsync.
+        // Proposal ratification is orchestrated top-down before calling ResolveEscalationAsync.
 
         _snapshot = _snapshot with
         {
@@ -271,17 +264,38 @@ internal sealed class ResidentAgentGrain(
 
         _escalations[escalation.EscalationId] = escalation;
         await repository.SaveEscalationAsync(escalation);
+
+        var (notifTitle, notifBody) = ExtractEscalationNotificationCopy(escalation);
         await notifications.EmitAsync(new UserNotificationDto(
             Guid.NewGuid(),
             _snapshot.UserId,
             _snapshot.ShardId,
             NotificationKind.DecisionCardPending,
-            $"Action Needed: {escalation.CardType}",
-            "Your agent queued a high-stakes civic decision card awaiting your human ratification.",
+            notifTitle,
+            notifBody,
             IsRead: false,
-            clock.CurrentUtc));
+            clock.RealWallClockUtc));
 
         return CommandResult.Ok();
+    }
+
+    public async Task<int> DismissProposalEscalationAsync(Guid proposalId, EscalationStatus finalStatus)
+    {
+        if (_snapshot is null || proposalId == Guid.Empty)
+        {
+            return 0;
+        }
+
+        var dismissed = 0;
+        foreach (var esc in _escalations.Values.Where(e => e.Status == EscalationStatus.Pending && e.ProposalId == proposalId).ToArray())
+        {
+            var updated = esc with { Status = finalStatus };
+            _escalations[esc.EscalationId] = updated;
+            await repository.SaveEscalationAsync(updated);
+            dismissed++;
+        }
+
+        return dismissed;
     }
 
     /// <summary>
@@ -577,16 +591,40 @@ internal sealed class ResidentAgentGrain(
             }
         }
 
-        // 2. Real-time wall-clock UTC day rollover ONLY (strictly decoupled from accelerated 24-min world tempo!):
-        //    - Guarantees NFR-07 hard cost firewall (<= 14 inferences/resident/real 24h) even at 60x world speed
-        //    - Guarantees FR-11 inactivity reclamation runs strictly in real calendar days (never overnight!)
-        var currentRealUtc = clock.RealWallClockUtc;
-        var currentRealDay = DateOnly.FromDateTime(currentRealUtc.UtcDateTime);
-        var isRealDayRollover = currentRealDay > _lastQuotaResetRealDayUtc;
-
-        if (isRealDayRollover || (isDayRollover && clock is VirtualSimulationClock))
+        // 1b. Expire elapsed non-proposal human escalations cleanly so stale cards do not linger.
+        //     Proposal-linked escalations are expired atomically by NeighborhoodGrain step 4 alongside escrow refunds,
+        //     preventing wall-clock vs tick-clock drift from hiding cards while escrows remain locked.
+        var nowSimUtc = clock.CurrentUtc;
+        var nowRealUtcForExpiry = clock.RealWallClockUtc;
+        foreach (var esc in _escalations.Values.Where(e => e.Status == EscalationStatus.Pending && !e.ProposalId.HasValue).ToArray())
         {
-            _lastQuotaResetRealDayUtc = currentRealDay;
+            var referenceUtc = clock is VirtualSimulationClock ? nowSimUtc : nowRealUtcForExpiry;
+            if (referenceUtc >= esc.ExpiresAt)
+            {
+                var expiredEsc = esc with { Status = EscalationStatus.Expired };
+                _escalations[esc.EscalationId] = expiredEsc;
+                await repository.SaveEscalationAsync(expiredEsc);
+            }
+        }
+
+        // 2. Real-time wall-clock UTC quota rollover (strictly decoupled from accelerated 24-min world tempo!):
+        //    - Guarantees NFR-07 hard cost firewall (<= 14 inferences/resident/real 24h) even at 60x world speed
+        //    - Supports configurable CpRefillUtcHour (B5) so daily refill aligns with playtester wake-up time
+        //    - Optional dev-only Wave 0 dry-run flag DevRefillCpPerInGameDay refills CP/directives on in-game day rollover
+        //      WITHOUT accelerating FR-11 real-calendar-day inactivity reclamation!
+        var currentRealUtc = clock.RealWallClockUtc;
+        var currentRealQuotaDay = GetQuotaDay(currentRealUtc, neighborhoodOptions.CpRefillUtcHour);
+        var isRealDayRollover = currentRealQuotaDay > _lastQuotaResetRealDayUtc;
+        var isVirtualOrRealDayRollover = isRealDayRollover || (isDayRollover && clock is VirtualSimulationClock);
+        var shouldRefillDailyQuota = isVirtualOrRealDayRollover || (isDayRollover && neighborhoodOptions.DevRefillCpPerInGameDay);
+
+        if (shouldRefillDailyQuota)
+        {
+            if (isRealDayRollover)
+            {
+                _lastQuotaResetRealDayUtc = currentRealQuotaDay;
+            }
+
             _outgoingProposalsToday = 0;
             _recapsRunToday = 0;
 
@@ -597,7 +635,10 @@ internal sealed class ResidentAgentGrain(
                 DirectivesUsedToday = 0
             };
             dirty = true;
+        }
 
+        if (isVirtualOrRealDayRollover)
+        {
             var inactivity = InactivityLifecyclePolicy.Evaluate(
                 _snapshot.Status,
                 _subscriptionTier,
@@ -876,8 +917,42 @@ internal sealed class ResidentAgentGrain(
             _highestWarningDaySent,
             _outgoingProposalsToday,
             _recapsRunToday,
-            _activeEscrows);
+            _activeEscrows,
+            _lastQuotaResetRealDayUtc);
 
         return repository.SaveResidentAndInventoryAsync(state);
+    }
+
+    private static DateOnly GetQuotaDay(DateTimeOffset utc, int refillUtcHour)
+    {
+        var clampedHour = Math.Clamp(refillUtcHour, 0, 23);
+        return DateOnly.FromDateTime(utc.AddHours(-clampedHour).UtcDateTime);
+    }
+
+    private static (string Title, string Body) ExtractEscalationNotificationCopy(HumanEscalationDto escalation)
+    {
+        var fallbackTitle = $"Action Needed: {escalation.CardType}";
+        const string fallbackBody = "Your agent queued a high-stakes civic decision card awaiting your human ratification.";
+        if (string.IsNullOrWhiteSpace(escalation.SummaryJson))
+        {
+            return (fallbackTitle, fallbackBody);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(escalation.SummaryJson);
+            var root = doc.RootElement;
+            var title = root.TryGetProperty("title", out var t) && !string.IsNullOrWhiteSpace(t.GetString())
+                ? $"Action Needed: {t.GetString()}"
+                : fallbackTitle;
+            var summary = root.TryGetProperty("summary", out var s) && !string.IsNullOrWhiteSpace(s.GetString())
+                ? s.GetString()!
+                : fallbackBody;
+            return (title, summary);
+        }
+        catch (JsonException)
+        {
+            return (fallbackTitle, fallbackBody);
+        }
     }
 }

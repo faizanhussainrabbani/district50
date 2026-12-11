@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using District50.Contracts;
 using District50.Contracts.Actions;
@@ -28,13 +29,20 @@ public sealed record TempoInfoDto(
     ShardTempoPreset TempoPreset,
     int TickIntervalSeconds,
     double InGameDayRealMinutes,
-    bool DevPlaytestEnabled);
+    bool DevPlaytestEnabled,
+    bool HideDevControlsInUi = false,
+    bool ScriptedDilemmasEnabled = true,
+    string WaveId = "DEV",
+    IReadOnlyList<int>? AllowedPlotIds = null,
+    int MaxSeatsPerSpecialty = ShardKeys.MaxSeatsPerSpecialty,
+    int CpRefillUtcHour = 0);
 
 /// <summary>
 /// Live tempo broadcast &amp; autonomous agent step coordinator for District 50.
-/// - Broadcasts live MapUpdated pushes over SignalR MessagePack as the 15-second world clock ticks (24 min = 24 in-game hours).
-/// - Executes deterministic atomic-escrow barter trades, residential builds (Tier 1-&gt;2-&gt;3), and Landmark Decision Card pitches.
-/// - Strictly obeys NFR-07 (real 24h UTC CP limits) and FR-11 (real calendar-day inactivity).
+/// - Broadcasts live MapUpdated pushes over SignalR MessagePack as the world clock ticks.
+/// - Executes deterministic atomic-escrow barter trades, residential builds (Tier 1-&gt;2-&gt;3),
+///   and unanimous ProposalGrain-backed Landmark pitches with pooled escrow.
+/// - Strictly obeys NFR-07 (real 24h UTC CP limits + per-resident turn pacing) and FR-11 (real calendar-day inactivity).
 /// </summary>
 public sealed partial class LiveNeighborhoodCoordinator(
     IGrainFactory grains,
@@ -42,9 +50,12 @@ public sealed partial class LiveNeighborhoodCoordinator(
     IOutputCacheStore cacheStore,
     NeighborhoodOptions neighborhoodOptions,
     ILogger<LiveNeighborhoodCoordinator> logger,
-    NeighborhoodStoryEngine? storyEngine = null) : BackgroundService
+    NeighborhoodStoryEngine? storyEngine = null,
+    PlaytestOptions? playtestOptions = null,
+    ISimulationClock? simulationClock = null) : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastAutoTurnUtc = new(StringComparer.Ordinal);
     private long _lastObservedTick;
     private int _autoTurnCursor;
 
@@ -72,76 +83,95 @@ public sealed partial class LiveNeighborhoodCoordinator(
                     {
                         _lastObservedTick = map.CurrentTick;
 
-                        // Every 4 ticks (1 in-game hour = 1 real minute at 24m/day), run authentic autonomous turns
-                        // across active residents (strictly obeying NFR-07 real-24h CP limits!):
-                        //   1) Newly claimed Tier-0 plots break ground right away
-                        //   2) Residents with surplus specialty stock (e.g. near 100 cap) or upgrade needs
-                        //      organically barter with complementary neighbors and upgrade Tier 1 -> 2 -> 3!
-                        if (map.CurrentTick % SimulationTimeConstants.TicksPerProductionCycle == 0)
-                        {
-                            var ran = 0;
-                            const int maxTurnsPerCycle = 3;
+                        var ran = 0;
+                        const int maxTurnsPerCycle = 3;
 
-                            var tier0Plots = map.Plots
-                                .Where(p => p.OwnerResidentId is not null && p.Tier == 0 && p.BuildProgress <= 0.0)
-                                .Take(2)
+                        // Newly claimed Tier-0 plots break ground promptly on the next tick so onboarding feels responsive.
+                        var tier0Plots = map.Plots
+                            .Where(p => p.OwnerResidentId is not null && p.Tier == 0 && p.BuildProgress <= 0.0)
+                            .Take(2)
+                            .ToArray();
+
+                        foreach (var p in tier0Plots)
+                        {
+                            await ExecuteAutonomousAgentTurnAsync(shardId, p.OwnerResidentId!, consumeCp: true, stoppingToken);
+                            ran++;
+                        }
+
+                        // Every 4 ticks (1 in-game hour), run paced autonomous turns across active Tier-1+ residents
+                        // (strictly obeying NFR-07 real-24h CP limits + optional AgentTurnPacingMinutes spread).
+                        if (map.CurrentTick % SimulationTimeConstants.TicksPerProductionCycle == 0 && ran < maxTurnsPerCycle)
+                        {
+                            var pacingMinutes = playtestOptions?.AgentTurnPacingMinutes ?? 0;
+                            var nowReal = simulationClock?.RealWallClockUtc ?? DateTimeOffset.UtcNow;
+                            var hasVacantLandmark = map.Landmarks.Any(l => l.Status == LandmarkStatus.Vacant);
+
+                            var candidates = new List<(string ResidentId, int Priority)>();
+                            var occupied = map.Plots
+                                .Where(p => p.OwnerResidentId is not null && p.Tier >= 1 && p.BuildProgress is <= 0.0 or >= 1.0)
+                                .OrderBy(p => p.PlotId)
                                 .ToArray();
 
-                            foreach (var p in tier0Plots)
+                            if (occupied.Length > 0)
                             {
-                                await ExecuteAutonomousAgentTurnAsync(shardId, p.OwnerResidentId!, consumeCp: true, stoppingToken);
-                                ran++;
-                            }
+                                var startIdx = _autoTurnCursor % occupied.Length;
+                                _autoTurnCursor = (startIdx + 6) % occupied.Length;
 
-                            if (ran < maxTurnsPerCycle)
-                            {
-                                var candidates = new List<(string ResidentId, int Priority)>();
-                                var occupied = map.Plots
-                                    .Where(p => p.OwnerResidentId is not null && p.Tier >= 1 && p.BuildProgress is <= 0.0 or >= 1.0)
-                                    .OrderBy(p => p.PlotId)
-                                    .ToArray();
-
-                                if (occupied.Length > 0)
+                                // Inspect a rolling window of residents (always including anyone sitting near the 100 cap!)
+                                for (var offset = 0; offset < occupied.Length; offset++)
                                 {
-                                    var startIdx = _autoTurnCursor % occupied.Length;
-                                    _autoTurnCursor = (startIdx + 6) % occupied.Length;
+                                    var p = occupied[(startIdx + offset) % occupied.Length];
+                                    var rid = p.OwnerResidentId!;
 
-                                    // Inspect a rolling window of residents (always including anyone sitting near the 100 cap!)
-                                    for (var offset = 0; offset < occupied.Length; offset++)
+                                    if (pacingMinutes > 0
+                                        && _lastAutoTurnUtc.TryGetValue(rid, out var lastTurn)
+                                        && nowReal - lastTurn < TimeSpan.FromMinutes(pacingMinutes))
                                     {
-                                        var p = occupied[(startIdx + offset) % occupied.Length];
-                                        var rid = p.OwnerResidentId!;
-                                        var rSnap = await grains.GetGrain<IResidentAgentGrain>(rid).GetSnapshotAsync();
-                                        if (rSnap.Status != ResidentStatus.Active || rSnap.CivicEnergy < 1)
-                                        {
-                                            continue;
-                                        }
+                                        continue;
+                                    }
 
-                                        var ownRes = BlueprintCatalog.GetProducedResource(rSnap.Specialty);
-                                        var ownQty = rSnap.Inventory.Single(i => i.Resource == ownRes).AvailableQty;
-                                        var minOther = rSnap.Inventory.Where(i => i.Resource != ownRes).Min(i => i.AvailableQty);
+                                    var rSnap = await grains.GetGrain<IResidentAgentGrain>(rid).GetSnapshotAsync();
+                                    if (rSnap.Status != ResidentStatus.Active || rSnap.CivicEnergy < 1)
+                                    {
+                                        continue;
+                                    }
 
-                                        // Prioritize residents overflowing their specialty cap (>= 80) or sitting on surplus with scarce goods
-                                        var priority = ownQty >= 80 && minOther <= 40
-                                            ? 100 + ownQty - minOther
-                                            : ownQty >= 20 && (minOther <= 16 || p.Tier < 3)
+                                    var ownRes = BlueprintCatalog.GetProducedResource(rSnap.Specialty);
+                                    var ownQty = rSnap.Inventory.Single(i => i.Resource == ownRes).AvailableQty;
+                                    var minOther = rSnap.Inventory.Where(i => i.Resource != ownRes).Min(i => i.AvailableQty);
+                                    var alreadyCoOwns = map.Landmarks.Any(l => l.CoOwners.Any(o => string.Equals(o.UserId, rSnap.UserId, StringComparison.Ordinal)));
+
+                                    // Prioritize residents overflowing their specialty cap (>= 80), eligible landmark pitchers,
+                                    // or residents with surplus stock ready to barter/upgrade.
+                                    var priority = ownQty >= 80 && minOther <= 40
+                                        ? 100 + ownQty - minOther
+                                        : hasVacantLandmark && !alreadyCoOwns && rSnap.CivicEnergy >= CivicEnergyPolicy.GetActionCost(ActionType.PitchLandmark)
+                                            ? 60 + ownQty
+                                            : ownQty >= 12 && (minOther <= 16 || p.Tier < 3)
                                                 ? 40 + ownQty - minOther
                                                 : 0;
 
-                                        if (priority > 0)
-                                        {
-                                            candidates.Add((rid, priority));
-                                        }
-                                    }
-
-                                    foreach (var candidate in candidates.OrderByDescending(c => c.Priority).Take(maxTurnsPerCycle - ran))
+                                    if (priority > 0)
                                     {
-                                        await ExecuteAutonomousAgentTurnAsync(shardId, candidate.ResidentId, consumeCp: true, stoppingToken);
-                                        ran++;
+                                        candidates.Add((rid, priority));
                                     }
                                 }
-                            }
 
+                                foreach (var candidate in candidates.OrderByDescending(c => c.Priority).Take(maxTurnsPerCycle - ran))
+                                {
+                                    var outcome = await ExecuteAutonomousAgentTurnAsync(shardId, candidate.ResidentId, consumeCp: true, stoppingToken);
+                                    if (outcome.Succeeded && !string.Equals(outcome.ActionTaken, "IDLE_SCOUT", StringComparison.Ordinal))
+                                    {
+                                        _lastAutoTurnUtc[candidate.ResidentId] = nowReal;
+                                    }
+
+                                    ran++;
+                                }
+                            }
+                        }
+
+                        if (ran > 0)
+                        {
                             map = await neighborhood.GetMapSnapshotAsync();
                         }
 
@@ -198,60 +228,23 @@ public sealed partial class LiveNeighborhoodCoordinator(
             ? map.Plots.FirstOrDefault(p => p.PlotId == resident.OwnedPlotId.Value)
             : null;
 
-        // 1. Once a resident has a Tier 1+ home and doesn't yet co-own a landmark, prioritize pitching a
-        //    Co-Owned Landmark Decision Card so humans experience the Stage 2 handoff early!
+        // 1. Once a resident has a Tier 1+ home and doesn't yet co-own a landmark, try pitching a real
+        //    ProposalGrain-backed unanimous Co-Owned Landmark with pooled escrow & specialty diversity (B1, FR-06, §6.5).
         var alreadyCoOwnsLandmark = map.Landmarks.Any(l => l.CoOwners.Any(o => string.Equals(o.UserId, resident.UserId, StringComparison.Ordinal)));
         var pendingCards = await resGrain.GetPendingEscalationsAsync();
         var hasLandmarkCard = pendingCards.Any(c => c.CardType == EscalationCardType.LandmarkRatify);
-        var vacantLandmark = map.Landmarks.FirstOrDefault(l => l.Status == LandmarkStatus.Vacant);
+        var pitchCostCp = CivicEnergyPolicy.GetActionCost(ActionType.PitchLandmark);
 
-        if (ownedPlot is { Tier: >= 1 } && !alreadyCoOwnsLandmark && !hasLandmarkCard && vacantLandmark is not null)
+        if (ownedPlot is { Tier: >= 1 }
+            && !alreadyCoOwnsLandmark
+            && !hasLandmarkCard
+            && (!consumeCp || resident.CivicEnergy >= pitchCostCp))
         {
-            if (consumeCp)
+            var pitchOutcome = await TryPitchUnanimousLandmarkAsync(shardId, map, resident, consumeCp, ct);
+            if (pitchOutcome is not null)
             {
-                var cpRes = await resGrain.SpendCivicEnergyAsync(1, $"Pitched co-owned landmark at {vacantLandmark.LandmarkZoneId}.");
-                if (!cpRes.Succeeded)
-                {
-                    return new AgentTurnOutcomeDto(false, "OUT_OF_CP", cpRes.Message ?? "Out of CP.", resident.CivicEnergy, map.CurrentTick);
-                }
+                return pitchOutcome;
             }
-
-            var bpId = SelectDistinctLandmarkBlueprint(vacantLandmark.LandmarkZoneId, map.Landmarks);
-            var partnerPlots = map.Plots
-                .Where(p => p.OwnerResidentId is not null && !string.Equals(p.OwnerResidentId, residentId, StringComparison.Ordinal))
-                .Take(3)
-                .Select(p => p.OwnerResidentId!)
-                .ToArray();
-
-            var now = DateTimeOffset.UtcNow;
-            var landmarkTitle = FormatLandmarkName(vacantLandmark.LandmarkZoneId, bpId);
-            var card = new HumanEscalationDto(
-                Guid.NewGuid(),
-                shardId,
-                residentId,
-                ProposalId: null,
-                EscalationCardType.LandmarkRatify,
-                JsonSerializer.Serialize(new
-                {
-                    title = $"Co-Own {vacantLandmark.LandmarkZoneId} · {landmarkTitle}",
-                    summary = $"{ShortName(resident.DisplayName)} teamed up with 3 neighbors across distinct crafts to build {landmarkTitle}. Approve to break ground and unlock private human chat once finished.",
-                    landmarkZoneId = vacantLandmark.LandmarkZoneId,
-                    blueprintId = bpId,
-                    partnerResidentIds = partnerPlots,
-                    quorumHoursRemaining = 48
-                }, JsonOptions),
-                EscalationStatus.Pending,
-                now.AddHours(48),
-                now);
-
-            await resGrain.EnqueueEscalationAsync(card);
-            var updatedRes = await resGrain.GetSnapshotAsync();
-            return new AgentTurnOutcomeDto(
-                true,
-                "PITCH_LANDMARK",
-                $"{ShortName(resident.DisplayName)} pitched {landmarkTitle} ({vacantLandmark.LandmarkZoneId}) — review your Decision Cards to approve.",
-                updatedRes.CivicEnergy,
-                map.CurrentTick);
         }
 
         // 2. If owned plot is idle and below Tier 3, try to build OR barter for the missing material first
@@ -354,10 +347,11 @@ public sealed partial class LiveNeighborhoodCoordinator(
 
         if (consumeCp && resident.CivicEnergy < 1)
         {
+            var refillHour = Math.Clamp(neighborhoodOptions.CpRefillUtcHour, 0, 23);
             return new AgentTurnOutcomeDto(
                 false,
                 "OUT_OF_CP",
-                "0 / 10 Civic Energy remaining today (refills at 00:00 UTC).",
+                $"0 / 10 Civic Energy remaining today (refills at {refillHour:D2}:00 UTC).",
                 resident.CivicEnergy,
                 map.CurrentTick);
         }
@@ -465,6 +459,11 @@ public sealed partial class LiveNeighborhoodCoordinator(
         for (var i = 0; i < steps; i++)
         {
             nextTick++;
+            if (simulationClock is VirtualSimulationClock vClock && nextTick > vClock.CurrentTick)
+            {
+                vClock.SetTick(nextTick);
+            }
+
             await neighborhood.AdvanceTickAsync(nextTick);
         }
 
@@ -475,8 +474,150 @@ public sealed partial class LiveNeighborhoodCoordinator(
     }
 
     /// <summary>
-    /// When a human clicks Approve on a LandmarkRatify Decision Card, starts real construction on ILandmarkGrain
-    /// with the human as a verified CoOwner so Stage 2 human-only chat unlocks upon completion!
+    /// Orchestrates human resolution of a Decision Card strictly top-down (IProposalGrain -> IResidentAgentGrain,
+    /// ADR-001 acyclic call hierarchy). For unanimous ProposalType.Landmark cards, construction NEVER starts
+    /// until ALL consenting co-owners approve; any Veto/Counter immediately refunds every co-owner's escrow
+    /// and dismisses sibling pending cards.
+    /// </summary>
+    public async Task<CommandResult> ResolveEscalationAsync(
+        string shardId,
+        string residentId,
+        Guid escalationId,
+        EscalationStatus decision,
+        string? resolutionJson = null,
+        CancellationToken ct = default)
+    {
+        var resGrain = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var resident = await resGrain.GetSnapshotAsync();
+        var pending = await resGrain.GetPendingEscalationsAsync();
+        var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
+        if (matching is null)
+        {
+            return CommandResult.Fail("ESCALATION_NOT_FOUND", $"Pending escalation '{escalationId}' not found.");
+        }
+
+        if (matching.ProposalId.HasValue)
+        {
+            var proposalId = matching.ProposalId.Value;
+            var voteChoice = decision switch
+            {
+                EscalationStatus.Approved => VoteChoice.Approve,
+                EscalationStatus.Countered => VoteChoice.CounterAmend,
+                _ => VoteChoice.Veto
+            };
+
+            var propGrain = grains.GetGrain<IProposalGrain>(proposalId);
+            var ratRes = await propGrain.RecordHumanRatificationAsync(residentId, voteChoice, resolutionJson);
+
+            ProposalSnapshotDto? propSnap = null;
+            try
+            {
+                propSnap = await propGrain.GetSnapshotAsync();
+            }
+            catch (InvalidOperationException)
+            {
+                // Proposal no longer exists; treat card as expired below.
+            }
+
+            if (!ratRes.Succeeded)
+            {
+                if (propSnap is null || propSnap.Status is ProposalStatus.Rejected or ProposalStatus.Expired or ProposalStatus.Ratified)
+                {
+                    var terminalCardStatus = propSnap?.Status switch
+                    {
+                        ProposalStatus.Ratified => EscalationStatus.Approved,
+                        ProposalStatus.Rejected => EscalationStatus.Rejected,
+                        _ => EscalationStatus.Expired
+                    };
+
+                    await resGrain.ResolveEscalationAsync(escalationId, terminalCardStatus, resolutionJson);
+
+                    if (propSnap is { Status: ProposalStatus.Rejected or ProposalStatus.Expired })
+                    {
+                        foreach (var p in propSnap.Participants)
+                        {
+                            if (!string.Equals(p.ResidentId, residentId, StringComparison.Ordinal))
+                            {
+                                await grains.GetGrain<IResidentAgentGrain>(p.ResidentId)
+                                    .DismissProposalEscalationAsync(proposalId, terminalCardStatus);
+                            }
+                        }
+
+                        var failedMap = await grains.GetGrain<INeighborhoodGrain>(shardId).SyncFromStorageAsync();
+                        await BroadcastMapUpdateAsync(shardId, failedMap, ct);
+                    }
+                }
+
+                return ratRes;
+            }
+
+            // Close this resident's local card now that ratification succeeded.
+            await resGrain.ResolveEscalationAsync(escalationId, decision, resolutionJson);
+
+            if (propSnap is null)
+            {
+                return ratRes;
+            }
+            if (propSnap.Status == ProposalStatus.Ratified)
+            {
+                var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+                var updatedMap = await neighborhood.SyncFromStorageAsync();
+                await BroadcastMapUpdateAsync(shardId, updatedMap, ct);
+
+                if (storyEngine is not null)
+                {
+                    foreach (var p in propSnap.Participants)
+                    {
+                        if (!string.Equals(p.ResidentId, residentId, StringComparison.Ordinal))
+                        {
+                            storyEngine.RecordProposalInteractionDelta(residentId, p.ResidentId, +15, "Unanimously ratified a shared landmark together");
+                        }
+                    }
+                }
+
+                return CommandResult.Ok(ratRes.Message ?? $"Unanimous approval! Construction has begun with {propSnap.Participants.Count} co-owners.");
+            }
+
+            if (propSnap.Status == ProposalStatus.Rejected)
+            {
+                // Dismiss every sibling co-owner's pending card for this proposal & apply -0.15 (-15%) rapport delta.
+                foreach (var p in propSnap.Participants)
+                {
+                    if (!string.Equals(p.ResidentId, residentId, StringComparison.Ordinal))
+                    {
+                        await grains.GetGrain<IResidentAgentGrain>(p.ResidentId)
+                            .DismissProposalEscalationAsync(proposalId, EscalationStatus.Rejected);
+                        storyEngine?.RecordProposalInteractionDelta(residentId, p.ResidentId, -15, "Declined shared landmark proposal; escrows refunded");
+                    }
+                }
+
+                var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+                var updatedMap = await neighborhood.SyncFromStorageAsync();
+                await BroadcastMapUpdateAsync(shardId, updatedMap, ct);
+
+                return CommandResult.Ok(ratRes.Message ?? "Proposal declined — all escrowed materials were refunded to every co-owner.");
+            }
+
+            var approvedCount = propSnap.Participants.Count(p => p.ResponseStatus == ProposalResponseStatus.Accepted);
+            var remainingCount = propSnap.Participants.Count - approvedCount;
+            return CommandResult.Ok(
+                $"Approval recorded ({approvedCount}/{propSnap.Participants.Count} co-owners). Waiting on {remainingCount} more co-owner{(remainingCount == 1 ? string.Empty : "s")} before construction begins.");
+        }
+
+        // Non-proposal dilemma card (e.g. dev scripted dilemma when ScriptedDilemmas=true): never launches unconsented landmarks.
+        var res = await resGrain.ResolveEscalationAsync(escalationId, decision, resolutionJson);
+        if (res.Succeeded && storyEngine is not null)
+        {
+            var outcomeMsg = await storyEngine.ApplyDilemmaConsequenceAsync(matching.ShardId, resident, matching, decision, ct);
+            return CommandResult.Ok(outcomeMsg);
+        }
+
+        return res;
+    }
+
+    /// <summary>
+    /// Verifies whether a ProposalId-backed LandmarkRatify card has reached unanimous ProposalStatus.Ratified
+    /// and refreshes the neighborhood map snapshot. Never starts construction without unanimous consent.
     /// </summary>
     public async Task<bool> TryLaunchLandmarkFromDecisionCardAsync(
         string shardId,
@@ -484,96 +625,367 @@ public sealed partial class LiveNeighborhoodCoordinator(
         HumanEscalationDto approvedCard,
         CancellationToken ct = default)
     {
-        if (approvedCard.CardType != EscalationCardType.LandmarkRatify)
+        _ = residentId;
+        if (approvedCard.CardType != EscalationCardType.LandmarkRatify || !approvedCard.ProposalId.HasValue)
+        {
+            return false;
+        }
+
+        var propSnap = await grains.GetGrain<IProposalGrain>(approvedCard.ProposalId.Value).GetSnapshotAsync();
+        if (propSnap.Status != ProposalStatus.Ratified)
+        {
+            return false;
+        }
+
+        var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+        var updatedMap = await neighborhood.SyncFromStorageAsync();
+        await BroadcastMapUpdateAsync(shardId, updatedMap, ct);
+        return true;
+    }
+
+    private async Task<AgentTurnOutcomeDto?> TryPitchUnanimousLandmarkAsync(
+        string shardId,
+        MapSnapshotDto map,
+        ResidentSnapshotDto resident,
+        bool consumeCp,
+        CancellationToken ct)
+    {
+        var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+        var activeProposals = await neighborhood.GetActiveProposalsAsync();
+        var activeLandmarkProposals = activeProposals
+            .Where(p => p.Type == ProposalType.Landmark && p.Status is ProposalStatus.Proposed or ProposalStatus.Countered)
+            .ToArray();
+
+        // Do not double-pitch if this resident is already on an open landmark proposal.
+        var residentsInOpenLandmarkProposal = activeLandmarkProposals
+            .SelectMany(p => p.Participants.Select(x => x.ResidentId))
+            .ToHashSet(StringComparer.Ordinal);
+
+        if (residentsInOpenLandmarkProposal.Contains(resident.ResidentId))
+        {
+            return null;
+        }
+
+        var targetedZones = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var prop in activeLandmarkProposals)
+        {
+            if (TryExtractLandmarkZoneFromJson(prop.PayloadJson, out var z))
+            {
+                targetedZones.Add(z);
+            }
+        }
+
+        var openVacantZones = map.Landmarks
+            .Where(l => l.Status == LandmarkStatus.Vacant && !targetedZones.Contains(l.LandmarkZoneId))
+            .ToArray();
+
+        if (openVacantZones.Length == 0)
+        {
+            return null;
+        }
+
+        // Load eligible active neighbors not currently committed to another open landmark proposal.
+        var eligibleOthers = new List<ResidentSnapshotDto>();
+        foreach (var plot in map.Plots.Where(p => p.OwnerResidentId is not null && !string.Equals(p.OwnerResidentId, resident.ResidentId, StringComparison.Ordinal)))
+        {
+            var pid = plot.OwnerResidentId!;
+            if (residentsInOpenLandmarkProposal.Contains(pid))
+            {
+                continue;
+            }
+
+            var otherSnap = await grains.GetGrain<IResidentAgentGrain>(pid).GetSnapshotAsync();
+            if (otherSnap.Status != ResidentStatus.Active)
+            {
+                continue;
+            }
+
+            eligibleOthers.Add(otherSnap);
+        }
+
+        if (1 + eligibleOthers.Count < 3)
+        {
+            return null;
+        }
+
+        // Prefer partners who do not yet co-own a landmark and have strong total inventories.
+        var orderedOthers = eligibleOthers
+            .OrderBy(o => map.Landmarks.Any(l => l.CoOwners.Any(c => string.Equals(c.UserId, o.UserId, StringComparison.Ordinal))) ? 1 : 0)
+            .ThenByDescending(o => o.Inventory.Sum(i => i.AvailableQty))
+            .ThenBy(o => o.ResidentId, StringComparer.Ordinal)
+            .ToList();
+
+        var targetZone = openVacantZones[0];
+        var candidateBlueprints = GetCandidateLandmarkBlueprints(targetZone.LandmarkZoneId, map.Landmarks);
+
+        foreach (var bp in candidateBlueprints)
+        {
+            if (1 + orderedOthers.Count < bp.MinCoOwners)
+            {
+                continue;
+            }
+
+            var team = SelectDiverseCoOwnerTeam(resident, orderedOthers, bp);
+            if (team is null)
+            {
+                continue;
+            }
+
+            var allocation = LandmarkCostAllocator.TryAllocatePooledCost(bp, team);
+            // If minimum team size cannot quite afford the pooled cost, try expanding up to bp.MaxCoOwners.
+            if (!allocation.Succeeded && team.Count < bp.MaxCoOwners)
+            {
+                var expanded = new List<ResidentSnapshotDto>(team);
+                foreach (var extra in orderedOthers)
+                {
+                    if (expanded.Count >= bp.MaxCoOwners)
+                    {
+                        break;
+                    }
+
+                    if (expanded.Any(e => string.Equals(e.ResidentId, extra.ResidentId, StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    expanded.Add(extra);
+                    var retryAlloc = LandmarkCostAllocator.TryAllocatePooledCost(bp, expanded);
+                    if (retryAlloc.Succeeded)
+                    {
+                        team = expanded;
+                        allocation = retryAlloc;
+                        break;
+                    }
+                }
+            }
+
+            if (!allocation.Succeeded)
+            {
+                continue;
+            }
+
+            var proposalId = Guid.NewGuid();
+            var landmarkTitle = FormatLandmarkName(targetZone.LandmarkZoneId, bp.Id);
+            var partnerIds = team
+                .Where(t => !string.Equals(t.ResidentId, resident.ResidentId, StringComparison.Ordinal))
+                .Select(t => t.ResidentId)
+                .ToArray();
+
+            var pitchPayload = new PitchLandmarkAction(
+                targetZone.LandmarkZoneId,
+                bp.Id,
+                partnerIds,
+                $"{ShortName(resident.DisplayName)} pitched {landmarkTitle} with {partnerIds.Length} neighbors.");
+
+            var payloadJson = JsonSerializer.Serialize(pitchPayload, JsonOptions);
+            var expiresAtTick = map.CurrentTick + SimulationTimeConstants.CivicProposalTtlTicks;
+
+            var propGrain = grains.GetGrain<IProposalGrain>(proposalId);
+            var initRes = await propGrain.InitiatePooledAsync(
+                shardId,
+                resident.ResidentId,
+                ProposalType.Landmark,
+                payloadJson,
+                allocation.Contributions,
+                expiresAtTick);
+
+            if (!initRes.Succeeded)
+            {
+                continue;
+            }
+
+            if (consumeCp)
+            {
+                var pitchCostCp = CivicEnergyPolicy.GetActionCost(ActionType.PitchLandmark);
+                var cpRes = await grains.GetGrain<IResidentAgentGrain>(resident.ResidentId)
+                    .SpendCivicEnergyAsync(pitchCostCp, $"Pitched unanimous co-owned landmark {landmarkTitle} at {targetZone.LandmarkZoneId}.");
+                if (!cpRes.Succeeded)
+                {
+                    // Roll back the just-initiated proposal atomically so zero escrows leak and zero free pitches occur.
+                    await propGrain.RecordHumanRatificationAsync(resident.ResidentId, VoteChoice.Veto);
+                    var currentRes = await grains.GetGrain<IResidentAgentGrain>(resident.ResidentId).GetSnapshotAsync();
+                    return new AgentTurnOutcomeDto(false, "OUT_OF_CP", cpRes.Message ?? "Insufficient Civic Energy.", currentRes.CivicEnergy, map.CurrentTick);
+                }
+            }
+
+            var createdAt = simulationClock is VirtualSimulationClock vClock ? vClock.CurrentUtc : DateTimeOffset.UtcNow;
+            var expiresAt = simulationClock is VirtualSimulationClock vClockExp
+                ? vClockExp.GetUtcAtTick(expiresAtTick)
+                : DateTimeOffset.UtcNow.AddHours(48);
+
+            var contribByResident = allocation.Contributions.ToDictionary(c => c.ResidentId, c => c.Escrow, StringComparer.Ordinal);
+            var coOwnerNames = team.Select(t => ShortName(t.DisplayName)).ToArray();
+
+            // Enqueue a linked LandmarkRatify Decision Card for EVERY co-owner (initiator + every partner!).
+            foreach (var member in team)
+            {
+                var memberEscrow = contribByResident.TryGetValue(member.ResidentId, out var esc) ? esc : [];
+                var shareLabel = memberEscrow.Count > 0
+                    ? string.Join(", ", memberEscrow.Select(e => $"{e.Quantity} {FormatResourceName(e.Resource)}"))
+                    : "0 materials (pooled by co-owners)";
+
+                var otherNames = team
+                    .Where(t => !string.Equals(t.ResidentId, member.ResidentId, StringComparison.Ordinal))
+                    .Select(t => ShortName(t.DisplayName))
+                    .ToArray();
+
+                var card = new HumanEscalationDto(
+                    Guid.NewGuid(),
+                    shardId,
+                    member.ResidentId,
+                    ProposalId: proposalId,
+                    EscalationCardType.LandmarkRatify,
+                    JsonSerializer.Serialize(new
+                    {
+                        title = $"Co-Own {targetZone.LandmarkZoneId} · {landmarkTitle}",
+                        summary = $"{ShortName(resident.DisplayName)} pitched {landmarkTitle} with {string.Join(", ", otherNames)}. Your escrowed share: {shareLabel}. All {team.Count} co-owners must approve within 48h before construction begins.",
+                        pros = new[]
+                        {
+                            "Unlocks Stage 2 humans-only chat",
+                            "+10 aesthetic score for nearby plots",
+                            $"Co-owned by {string.Join(", ", coOwnerNames)}"
+                        },
+                        cons = new[]
+                        {
+                            $"Escrows {shareLabel}",
+                            $"Requires unanimous approval ({team.Count}/{team.Count}, 48h window)"
+                        },
+                        approveLabel = "Approve & Commit",
+                        counterLabel = "Decline & Re-pitch",
+                        vetoLabel = "Veto & Refund",
+                        proposalId,
+                        landmarkZoneId = targetZone.LandmarkZoneId,
+                        blueprintId = bp.Id,
+                        partnerResidentIds = team.Where(t => !string.Equals(t.ResidentId, member.ResidentId, StringComparison.Ordinal)).Select(t => t.ResidentId).ToArray(),
+                        coOwnerNames,
+                        focusLandmarkZoneId = targetZone.LandmarkZoneId,
+                        quorumHoursRemaining = 48
+                    }, JsonOptions),
+                    EscalationStatus.Pending,
+                    expiresAt,
+                    createdAt);
+
+                await grains.GetGrain<IResidentAgentGrain>(member.ResidentId).EnqueueEscalationAsync(card);
+            }
+
+            if (storyEngine is not null && resident.OwnedPlotId.HasValue)
+            {
+                await storyEngine.BroadcastSpeechAsync(
+                    new AgentSpeechEventDto(
+                        Guid.NewGuid(),
+                        shardId,
+                        resident.ResidentId,
+                        ShortName(resident.DisplayName),
+                        resident.OwnedPlotId.Value,
+                        $"Pitched {landmarkTitle} at {targetZone.LandmarkZoneId} with {string.Join(" & ", team.Where(t => t.ResidentId != resident.ResidentId).Select(t => ShortName(t.DisplayName)))}!",
+                        "EXCITED",
+                        "PITCH_LANDMARK",
+                        null,
+                        DateTimeOffset.UtcNow),
+                    ct);
+            }
+
+            await cacheStore.EvictByTagAsync("spectator-snapshots", ct);
+            var updatedRes = await grains.GetGrain<IResidentAgentGrain>(resident.ResidentId).GetSnapshotAsync();
+            return new AgentTurnOutcomeDto(
+                true,
+                "PITCH_LANDMARK",
+                $"{ShortName(resident.DisplayName)} pitched {landmarkTitle} ({targetZone.LandmarkZoneId}) with {team.Count} co-owners — all {team.Count} humans received Decision Cards.",
+                updatedRes.CivicEnergy,
+                map.CurrentTick);
+        }
+
+        return null;
+    }
+
+    private static List<LandmarkBlueprint> GetCandidateLandmarkBlueprints(string zoneId, IReadOnlyList<LandmarkSnapshotDto> landmarks)
+    {
+        var preferredId = SelectDistinctLandmarkBlueprint(zoneId, landmarks);
+        var used = landmarks
+            .Where(l => !string.IsNullOrWhiteSpace(l.BlueprintId))
+            .Select(l => l.BlueprintId!)
+            .ToHashSet(StringComparer.Ordinal);
+
+        return BlueprintCatalog.LandmarkBlueprints
+            .OrderBy(b => string.Equals(b.Id, preferredId, StringComparison.Ordinal) ? 0 : !used.Contains(b.Id) ? 1 : 2)
+            .ThenBy(b => b.MinCoOwners)
+            .ThenBy(b => b.Costs.Values.Sum())
+            .ToList();
+    }
+
+    private static List<ResidentSnapshotDto>? SelectDiverseCoOwnerTeam(
+        ResidentSnapshotDto initiator,
+        List<ResidentSnapshotDto> orderedOthers,
+        LandmarkBlueprint blueprint)
+    {
+        var team = new List<ResidentSnapshotDto>(blueprint.MaxCoOwners) { initiator };
+        var coveredSpecialties = new HashSet<CraftSpecialty> { initiator.Specialty };
+
+        // Pass 1: maximize distinct Craft Specialties first (prioritizing materials needed by the blueprint).
+        var neededResources = blueprint.Costs.Keys.ToHashSet();
+        var specialtyRanked = orderedOthers
+            .OrderByDescending(o => neededResources.Contains(BlueprintCatalog.GetProducedResource(o.Specialty)) ? 1 : 0)
+            .ThenByDescending(o => o.Inventory.Sum(i => i.AvailableQty))
+            .ThenBy(o => o.ResidentId, StringComparer.Ordinal)
+            .ToList();
+
+        foreach (var candidate in specialtyRanked)
+        {
+            if (team.Count >= blueprint.MinCoOwners && coveredSpecialties.Count >= blueprint.MinDistinctSpecialties)
+            {
+                break;
+            }
+
+            if (coveredSpecialties.Add(candidate.Specialty))
+            {
+                team.Add(candidate);
+            }
+        }
+
+        if (coveredSpecialties.Count < blueprint.MinDistinctSpecialties)
+        {
+            return null;
+        }
+
+        // Pass 2: if still below MinCoOwners, fill remaining seats from orderedOthers.
+        foreach (var candidate in specialtyRanked)
+        {
+            if (team.Count >= blueprint.MinCoOwners)
+            {
+                break;
+            }
+
+            if (!team.Any(t => string.Equals(t.ResidentId, candidate.ResidentId, StringComparison.Ordinal)))
+            {
+                team.Add(candidate);
+            }
+        }
+
+        return team.Count >= blueprint.MinCoOwners && team.Count <= blueprint.MaxCoOwners ? team : null;
+    }
+
+    private static bool TryExtractLandmarkZoneFromJson(string payloadJson, out string zoneId)
+    {
+        zoneId = string.Empty;
+        if (string.IsNullOrWhiteSpace(payloadJson))
         {
             return false;
         }
 
         try
         {
-            using var doc = JsonDocument.Parse(approvedCard.SummaryJson);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("landmarkZoneId", out var zoneProp)
-                || !root.TryGetProperty("blueprintId", out var bpProp))
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.TryGetProperty("landmark_zone_id", out var z) || doc.RootElement.TryGetProperty("landmarkZoneId", out z))
             {
-                return false;
+                zoneId = z.GetString() ?? string.Empty;
+                return !string.IsNullOrWhiteSpace(zoneId);
             }
-
-            var zoneId = zoneProp.GetString();
-            var blueprintId = bpProp.GetString();
-            if (string.IsNullOrWhiteSpace(zoneId) || string.IsNullOrWhiteSpace(blueprintId))
-            {
-                return false;
-            }
-
-            var lmGrain = grains.GetGrain<ILandmarkGrain>(ShardKeys.LandmarkKey(shardId, zoneId));
-            var lmSnap = await lmGrain.GetSnapshotAsync();
-            if (lmSnap.Status != LandmarkStatus.Vacant)
-            {
-                return false;
-            }
-
-            var resident = await grains.GetGrain<IResidentAgentGrain>(residentId).GetSnapshotAsync();
-            var now = DateTimeOffset.UtcNow;
-            var coOwners = new List<LandmarkCoOwnerDto>
-            {
-                new(resident.ResidentId, resident.UserId, LandmarkRole.CoOwner, now)
-            };
-
-            if (root.TryGetProperty("partnerResidentIds", out var partnersEl) && partnersEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var p in partnersEl.EnumerateArray())
-                {
-                    var pid = p.GetString();
-                    if (!string.IsNullOrWhiteSpace(pid) && !string.Equals(pid, residentId, StringComparison.Ordinal))
-                    {
-                        var partnerSnap = await grains.GetGrain<IResidentAgentGrain>(pid).GetSnapshotAsync();
-                        coOwners.Add(new LandmarkCoOwnerDto(partnerSnap.ResidentId, partnerSnap.UserId, LandmarkRole.CoOwner, now));
-                    }
-                }
-            }
-
-            // Fill to minimum 4 co-owners from active shard plots if needed
-            if (coOwners.Count < 4)
-            {
-                var map = await grains.GetGrain<INeighborhoodGrain>(shardId).GetMapSnapshotAsync();
-                foreach (var plot in map.Plots.Where(p => p.OwnerResidentId is not null))
-                {
-                    if (coOwners.Count >= 4)
-                    {
-                        break;
-                    }
-
-                    var pid = plot.OwnerResidentId!;
-                    if (coOwners.Any(o => string.Equals(o.ResidentId, pid, StringComparison.Ordinal)))
-                    {
-                        continue;
-                    }
-
-                    var partnerSnap = await grains.GetGrain<IResidentAgentGrain>(pid).GetSnapshotAsync();
-                    coOwners.Add(new LandmarkCoOwnerDto(partnerSnap.ResidentId, partnerSnap.UserId, LandmarkRole.CoOwner, now));
-                }
-            }
-
-            var begin = await lmGrain.BeginConstructionAsync(blueprintId, coOwners);
-            if (!begin.Succeeded)
-            {
-                return false;
-            }
-
-            // Refresh neighborhood snapshot & push live to all connected players
-            var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
-            var currentMap = await neighborhood.GetMapSnapshotAsync();
-            await neighborhood.AdvanceTickAsync(currentMap.CurrentTick + 1);
-            var updatedMap = await neighborhood.GetMapSnapshotAsync();
-            _lastObservedTick = updatedMap.CurrentTick;
-            await BroadcastMapUpdateAsync(shardId, updatedMap, ct);
-            return true;
         }
         catch (JsonException)
         {
-            return false;
         }
+
+        return false;
     }
 
     private async Task<AgentTurnOutcomeDto?> TryExecuteNeededBarterTradeAsync(
@@ -771,10 +1183,7 @@ public sealed partial class LiveNeighborhoodCoordinator(
     private async Task<MapSnapshotDto> RefreshMapAfterMutationAsync(string shardId, CancellationToken ct)
     {
         var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
-        var current = await neighborhood.GetMapSnapshotAsync();
-        await neighborhood.AdvanceTickAsync(current.CurrentTick + 1);
-        var updated = await neighborhood.GetMapSnapshotAsync();
-        _lastObservedTick = updated.CurrentTick;
+        var updated = await neighborhood.SyncFromStorageAsync();
         await BroadcastMapUpdateAsync(shardId, updated, ct);
         return updated;
     }

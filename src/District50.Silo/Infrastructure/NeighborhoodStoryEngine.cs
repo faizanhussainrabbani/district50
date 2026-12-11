@@ -87,7 +87,8 @@ public sealed partial class NeighborhoodStoryEngine(
     IGrainFactory grains,
     IAgentPlanner planner,
     IHubContext<NeighborhoodHub> hubContext,
-    ILogger<NeighborhoodStoryEngine> logger)
+    ILogger<NeighborhoodStoryEngine> logger,
+    PlaytestOptions? playtestOptions = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -363,6 +364,11 @@ public sealed partial class NeighborhoodStoryEngine(
     /// </summary>
     public async Task<HumanEscalationDto?> EnsureFreshDilemmaAsync(string shardId, ResidentSnapshotDto resident, bool forceNew = false)
     {
+        if (playtestOptions is { ScriptedDilemmas: false })
+        {
+            return null;
+        }
+
         var resGrain = grains.GetGrain<IResidentAgentGrain>(resident.ResidentId);
         var existing = await resGrain.GetPendingEscalationsAsync();
         if (!forceNew && existing.Count > 0)
@@ -631,6 +637,11 @@ public sealed partial class NeighborhoodStoryEngine(
         _gazetteCache.TryRemove(dayKey, out _);
 
         return summaryOutcome;
+    }
+
+    public void RecordProposalInteractionDelta(string residentA, string residentB, int rapportDelta, string sharedStoryNote)
+    {
+        AdjustRapport(residentA, residentB, rapportDelta, sharedStoryNote);
     }
 
     /// <summary>

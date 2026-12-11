@@ -69,7 +69,9 @@ internal sealed class Tier2WriteBehindChannel : BackgroundService
 
         foreach (var plot in latestPlots.Values)
         {
-            await _repository.SavePlotAsync(plot, ct);
+            // Single atomic conditional update prevents out-of-order Tier-2 write-behind from
+            // clobbering newer Tier-1 commits (completed builds, upgrades, score updates, transfers, reclamation).
+            await _repository.TrySaveIntermediatePlotProgressAsync(plot, ct);
         }
     }
 

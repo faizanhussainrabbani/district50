@@ -134,22 +134,19 @@ public sealed class NeighborhoodHub(
                 return CommandResult.Fail("FORBIDDEN", "Authenticated user does not own this resident.");
             }
 
+            if (coordinator is not null)
+            {
+                return await coordinator.ResolveEscalationAsync(snapshot.ShardId, residentId, escalationId, decision, resolutionJson);
+            }
+
             var pending = await grain.GetPendingEscalationsAsync();
             var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
             var result = await grain.ResolveEscalationAsync(escalationId, decision, resolutionJson);
 
-            if (result.Succeeded && matching is not null)
+            if (result.Succeeded && matching is not null && storyEngine is not null)
             {
-                if (decision == EscalationStatus.Approved && coordinator is not null)
-                {
-                    await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching);
-                }
-
-                if (storyEngine is not null)
-                {
-                    var outcomeMsg = await storyEngine.ApplyDilemmaConsequenceAsync(matching.ShardId, snapshot, matching, decision);
-                    return new CommandResult(true, null, outcomeMsg);
-                }
+                var outcomeMsg = await storyEngine.ApplyDilemmaConsequenceAsync(matching.ShardId, snapshot, matching, decision);
+                return new CommandResult(true, null, outcomeMsg);
             }
 
             return result;

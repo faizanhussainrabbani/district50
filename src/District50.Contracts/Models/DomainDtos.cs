@@ -152,6 +152,12 @@ public sealed record ProposalParticipantDto(
     [property: Id(3)] DateTimeOffset? RespondedAt);
 
 [GenerateSerializer]
+[Alias("District50.Contracts.Models.ProposalContributionDto")]
+public sealed record ProposalContributionDto(
+    [property: Id(0)] string ResidentId,
+    [property: Id(1)] IReadOnlyList<ResourceAmount> Escrow);
+
+[GenerateSerializer]
 [Alias("District50.Contracts.Models.ProposalSnapshotDto")]
 public sealed record ProposalSnapshotDto(
     [property: Id(0)] Guid ProposalId,

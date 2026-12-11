@@ -25,6 +25,13 @@ public interface INeighborhoodGrain : IGrainWithStringKey
     [Alias("GetTimelapseAsync")]
     Task<TimelapseResponseDto> GetTimelapseAsync(long fromTick, long toTick);
 
+    [ReadOnly, AlwaysInterleave]
+    [Alias("GetActiveProposalsAsync")]
+    Task<IReadOnlyList<ProposalSnapshotDto>> GetActiveProposalsAsync();
+
+    [Alias("SyncFromStorageAsync")]
+    Task<MapSnapshotDto> SyncFromStorageAsync();
+
     [Alias("RegisterResidentSeatAsync")]
     Task<CommandResult> RegisterResidentSeatAsync(string residentId, string userId, CraftSpecialty specialty, int plotId);
 
@@ -137,6 +144,9 @@ public interface IResidentAgentGrain : IGrainWithStringKey
     [Alias("EnqueueEscalationAsync")]
     Task<CommandResult> EnqueueEscalationAsync(HumanEscalationDto escalation);
 
+    [Alias("DismissProposalEscalationAsync")]
+    Task<int> DismissProposalEscalationAsync(Guid proposalId, EscalationStatus finalStatus);
+
     [Alias("TriggerDeliberationAsync")]
     Task<CommandResult> TriggerDeliberationAsync(string triggerReason);
 
@@ -178,6 +188,15 @@ public interface IProposalGrain : IGrainWithGuidKey
         string payloadJson,
         IReadOnlyList<string> targetResidentIds,
         IReadOnlyList<ResourceAmount> initiatorEscrow,
+        long expiresAtTick);
+
+    [Alias("InitiatePooledAsync")]
+    Task<CommandResult> InitiatePooledAsync(
+        string shardId,
+        string initiatorResidentId,
+        ProposalType type,
+        string payloadJson,
+        IReadOnlyList<ProposalContributionDto> contributions,
         long expiresAtTick);
 
     [Alias("RespondAsync")]

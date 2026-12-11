@@ -111,11 +111,14 @@ public static class BlueprintCatalog
         _ => throw new ArgumentOutOfRangeException(nameof(specialty), specialty, "Unknown craft specialty.")
     };
 
-    public static bool IsSpecialtySeatAvailable(int currentCountInShard) =>
-        currentCountInShard is >= 0 and < ShardKeys.MaxSeatsPerSpecialty;
+    public static bool IsSpecialtySeatAvailable(int currentCountInShard, int maxSeatsPerSpecialty = ShardKeys.MaxSeatsPerSpecialty) =>
+        maxSeatsPerSpecialty > 0 && currentCountInShard >= 0 && currentCountInShard < maxSeatsPerSpecialty;
 
-    public static bool ShouldShowSpecialtyScarcityBadge(int currentCountInShard) =>
-        currentCountInShard is >= 0 and < SpecialtyScarcityBadgeThreshold;
+    public static bool ShouldShowSpecialtyScarcityBadge(int currentCountInShard, int maxSeatsPerSpecialty = ShardKeys.MaxSeatsPerSpecialty)
+    {
+        var threshold = Math.Min(SpecialtyScarcityBadgeThreshold, Math.Max(1, maxSeatsPerSpecialty));
+        return currentCountInShard >= 0 && currentCountInShard < threshold;
+    }
 
     public static bool TryGetResidential(string blueprintId, out ResidentialBlueprint? blueprint) =>
         ResidentialById.TryGetValue(blueprintId, out blueprint);
@@ -125,6 +128,18 @@ public static class BlueprintCatalog
 
     public static bool TryGetLandmark(string blueprintId, out LandmarkBlueprint? blueprint) =>
         LandmarkById.TryGetValue(blueprintId, out blueprint);
+
+    public static string GetLandmarkDisplayName(string? blueprintId) => blueprintId switch
+    {
+        "LM_CORNER_CAFE" => "Corner Café",
+        "LM_ROOFTOP_CINEMA" => "Rooftop Cinema",
+        "LM_MUSIC_PAVILION" => "Music Pavilion",
+        "LM_BOTANICAL_CONSERVATORY" => "Botanical Conservatory",
+        "LM_NEIGHBORHOOD_COURT" => "Neighborhood Court",
+        "LM_NIGHT_MARKET_HALL" => "Night Market Hall",
+        null or "" => "Communal Landmark",
+        _ => blueprintId
+    };
 
     /// <summary>
     /// Computes effective cost for residential construction: full cost for next tier upgrade,

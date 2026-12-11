@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Dapper;
 using District50.Contracts;
@@ -237,6 +238,37 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
             cancellationToken: ct));
     }
 
+    public async Task<bool> TrySaveIntermediatePlotProgressAsync(PlotSnapshotDto plot, CancellationToken ct = default)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        const string sql = """
+            UPDATE plots
+            SET build_progress = @BuildProgress,
+                updated_at = NOW()
+            WHERE shard_id = @ShardId
+              AND plot_id = @PlotId
+              AND owner_resident_id IS NOT DISTINCT FROM @OwnerResidentId
+              AND blueprint_id IS NOT DISTINCT FROM @BlueprintId
+              AND tier = @Tier
+              AND build_progress < 1.0
+              AND build_progress < @BuildProgress;
+            """;
+
+        var affected = await conn.ExecuteAsync(new CommandDefinition(
+            sql,
+            new
+            {
+                plot.ShardId,
+                plot.PlotId,
+                plot.OwnerResidentId,
+                plot.BlueprintId,
+                plot.Tier,
+                plot.BuildProgress
+            },
+            cancellationToken: ct));
+        return affected > 0;
+    }
+
     public async Task<IReadOnlyList<RoadSegmentDto>> GetAllRoadsAsync(string shardId, CancellationToken ct = default)
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
@@ -456,6 +488,7 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
                    p.plot_id AS OwnedPlotId, r.display_name AS DisplayName, r.specialty AS Specialty,
                    r.aesthetic_tag AS AestheticTag, r.civic_energy AS CivicEnergy,
                    r.directives_used_today AS DirectivesUsedToday, r.last_human_checkin_at AS LastHumanCheckinAt,
+                   r.last_quota_reset_day AS LastQuotaResetDay,
                    r.status AS Status, u.subscription_tier AS SubscriptionTier,
                    r.private_match_vec::vector::real[] AS PrivateMatchVec,
                    r.taste_vec::vector::real[] AS TasteVec
@@ -524,6 +557,11 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
             row.TasteVec ?? new float[ShardKeys.EmbeddingDimensions],
             row.PrivateMatchVec ?? new float[ShardKeys.EmbeddingDimensions]);
 
+        DateOnly? lastQuotaDay = !string.IsNullOrWhiteSpace(row.LastQuotaResetDay)
+            && DateOnly.TryParseExact(row.LastQuotaResetDay, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedQuotaDay)
+                ? parsedQuotaDay
+                : null;
+
         return new ResidentStoredState(
             snapshot,
             vectors,
@@ -531,7 +569,8 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
             HighestWarningDaySent: 0,
             OutgoingProposalsToday: 0,
             RecapsRunToday: 0,
-            escrows);
+            escrows,
+            lastQuotaDay);
     }
 
     public async Task<IReadOnlyList<ResidentStoredState>> GetAllResidentsInShardAsync(string shardId, CancellationToken ct = default)
@@ -563,17 +602,18 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
         const string upsertResident = """
             INSERT INTO residents (
                 resident_id, user_id, shard_id, display_name, specialty, aesthetic_tag,
-                civic_energy, directives_used_today, last_human_checkin_at, status,
+                civic_energy, directives_used_today, last_human_checkin_at, last_quota_reset_day, status,
                 private_match_vec, taste_vec)
             VALUES (
                 @ResidentId, @UserId, @ShardId, @DisplayName, @Specialty, @AestheticTag,
-                @CivicEnergy, @DirectivesUsedToday, @LastHumanCheckinAt, @Status,
+                @CivicEnergy, @DirectivesUsedToday, @LastHumanCheckinAt, @LastQuotaResetDay, @Status,
                 @PrivateMatchVec::vector::halfvec, @TasteVec::vector::halfvec)
             ON CONFLICT (resident_id) DO UPDATE
             SET display_name = EXCLUDED.display_name,
                 civic_energy = EXCLUDED.civic_energy,
                 directives_used_today = EXCLUDED.directives_used_today,
                 last_human_checkin_at = EXCLUDED.last_human_checkin_at,
+                last_quota_reset_day = COALESCE(EXCLUDED.last_quota_reset_day, residents.last_quota_reset_day),
                 status = EXCLUDED.status,
                 private_match_vec = EXCLUDED.private_match_vec,
                 taste_vec = EXCLUDED.taste_vec;
@@ -592,6 +632,7 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
                 s.CivicEnergy,
                 s.DirectivesUsedToday,
                 s.LastHumanCheckinAt,
+                LastQuotaResetDay = state.LastQuotaResetRealDayUtc?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 Status = ToWire(s.Status),
                 state.Vectors.PrivateMatchVec,
                 state.Vectors.TasteVec
@@ -1089,6 +1130,7 @@ internal sealed class PostgresDistrict50Repository(NpgsqlDataSource dataSource) 
         public int CivicEnergy { get; set; }
         public int DirectivesUsedToday { get; set; }
         public DateTimeOffset LastHumanCheckinAt { get; set; }
+        public string? LastQuotaResetDay { get; set; }
         public string Status { get; set; } = "ACTIVE";
         public string SubscriptionTier { get; set; } = "FREE";
         public float[]? PrivateMatchVec { get; set; }

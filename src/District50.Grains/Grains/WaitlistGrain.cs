@@ -15,7 +15,8 @@ namespace District50.Grains.Grains;
 internal sealed class WaitlistGrain(
     IDistrict50Repository repository,
     ISimulationClock clock,
-    IUserNotificationSink notifications) : Grain, IWaitlistGrain
+    IUserNotificationSink notifications,
+    NeighborhoodOptions options) : Grain, IWaitlistGrain
 {
     private readonly List<WaitlistEntryDto> _entries = [];
 
@@ -47,15 +48,16 @@ internal sealed class WaitlistGrain(
 
         if (map.OccupiedSeats < map.MaxSeats)
         {
+            var maxPerSpecialty = Math.Clamp(options.MaxSeatsPerSpecialty, 1, ShardKeys.MaxSeatsPerSpecialty);
             var specialtyCounts = await neighborhood.GetSpecialtyCountsAsync();
-            if (specialtyCounts.TryGetValue(specialty, out var count) && !BlueprintCatalog.IsSpecialtySeatAvailable(count))
+            if (specialtyCounts.TryGetValue(specialty, out var count) && !BlueprintCatalog.IsSpecialtySeatAvailable(count, maxPerSpecialty))
             {
-                return new WaitlistAdmissionResult(false, null, null, $"Craft specialty {specialty} is currently full ({ShardKeys.MaxSeatsPerSpecialty}/{ShardKeys.MaxSeatsPerSpecialty}). Choose another specialty.");
+                return new WaitlistAdmissionResult(false, null, null, $"Craft specialty {specialty} is currently full ({maxPerSpecialty}/{maxPerSpecialty}). Choose another specialty.");
             }
 
-            // Use preferred plot if vacant; otherwise pick first vacant plot deterministically
-            var targetPlot = map.Plots.FirstOrDefault(p => p.PlotId == preferredPlotId && p.OwnerResidentId is null)
-                          ?? map.Plots.FirstOrDefault(p => p.OwnerResidentId is null);
+            // Use preferred plot if vacant & allowed for the active wave; otherwise pick first vacant allowed plot deterministically
+            var targetPlot = map.Plots.FirstOrDefault(p => p.PlotId == preferredPlotId && p.OwnerResidentId is null && options.IsPlotAllowedForClaim(p.PlotId))
+                          ?? map.Plots.FirstOrDefault(p => p.OwnerResidentId is null && options.IsPlotAllowedForClaim(p.PlotId));
 
             if (targetPlot is not null)
             {

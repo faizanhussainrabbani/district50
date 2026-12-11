@@ -28,7 +28,8 @@ internal sealed record ResidentStoredState(
     int HighestWarningDaySent,
     int OutgoingProposalsToday,
     int RecapsRunToday,
-    IReadOnlyDictionary<Guid, IReadOnlyList<ResourceAmount>> ActiveProposalEscrows);
+    IReadOnlyDictionary<Guid, IReadOnlyList<ResourceAmount>> ActiveProposalEscrows,
+    DateOnly? LastQuotaResetRealDayUtc = null);
 
 public sealed record NeighborhoodHeader(
     string ShardId,
@@ -60,6 +61,7 @@ internal interface IDistrict50Repository
     Task<IReadOnlyList<PlotSnapshotDto>> GetAllPlotsAsync(string shardId, CancellationToken ct = default);
     Task<bool> TryClaimPlotAtomicAsync(string shardId, int plotId, string residentId, CancellationToken ct = default);
     Task SavePlotAsync(PlotSnapshotDto plot, CancellationToken ct = default);
+    Task<bool> TrySaveIntermediatePlotProgressAsync(PlotSnapshotDto plot, CancellationToken ct = default);
 
     Task<IReadOnlyList<RoadSegmentDto>> GetAllRoadsAsync(string shardId, CancellationToken ct = default);
     Task SaveRoadAsync(RoadSegmentDto road, CancellationToken ct = default);

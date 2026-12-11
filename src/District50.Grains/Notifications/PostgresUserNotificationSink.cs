@@ -18,6 +18,28 @@ public sealed class NotificationDeliveryOptions
     /// Dispatched asynchronously via bounded background channel so fast-path latency is never impacted.
     /// </summary>
     public string? WebhookUrl { get; set; }
+
+    /// <summary>
+    /// Optional per-user private webhook overrides (keyed by userId) so playtesters receive
+    /// personal notifications in private channels without cross-tester leakage.
+    /// </summary>
+    public Dictionary<string, string> UserWebhookUrls { get; set; } = new(StringComparer.Ordinal);
+
+    public string? ResolveWebhookUrl(string userId)
+    {
+        if (!string.IsNullOrWhiteSpace(userId)
+            && UserWebhookUrls.TryGetValue(userId, out var userUrl)
+            && !string.IsNullOrWhiteSpace(userUrl))
+        {
+            return userUrl;
+        }
+
+        return string.IsNullOrWhiteSpace(WebhookUrl) ? null : WebhookUrl;
+    }
+
+    public bool HasAnyWebhookConfigured =>
+        !string.IsNullOrWhiteSpace(WebhookUrl)
+        || UserWebhookUrls.Values.Any(v => !string.IsNullOrWhiteSpace(v));
 }
 
 /// <summary>
@@ -36,7 +58,7 @@ public sealed partial class WebhookNotificationDispatcher(
 
     public void Enqueue(UserNotificationDto notification)
     {
-        if (string.IsNullOrWhiteSpace(options.WebhookUrl))
+        if (options.ResolveWebhookUrl(notification.UserId) is null)
         {
             return;
         }
@@ -46,7 +68,7 @@ public sealed partial class WebhookNotificationDispatcher(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (string.IsNullOrWhiteSpace(options.WebhookUrl))
+        if (!options.HasAnyWebhookConfigured)
         {
             return;
         }
@@ -57,6 +79,12 @@ public sealed partial class WebhookNotificationDispatcher(
         {
             await foreach (var item in _channel.Reader.ReadAllAsync(stoppingToken))
             {
+                var targetUrl = options.ResolveWebhookUrl(item.UserId);
+                if (string.IsNullOrWhiteSpace(targetUrl))
+                {
+                    continue;
+                }
+
                 try
                 {
                     // Payload shape compatible with Discord (`content`) + generic JSON webhooks
@@ -66,7 +94,7 @@ public sealed partial class WebhookNotificationDispatcher(
                         notification = item
                     };
 
-                    using var resp = await http.PostAsJsonAsync(options.WebhookUrl, payload, stoppingToken);
+                    using var resp = await http.PostAsJsonAsync(targetUrl, payload, stoppingToken);
                     if (!resp.IsSuccessStatusCode)
                     {
                         LogWebhookNonSuccess(logger, (int)resp.StatusCode, item.Kind);

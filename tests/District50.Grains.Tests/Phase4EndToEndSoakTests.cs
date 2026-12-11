@@ -541,12 +541,30 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
         Assert.NotNull(pitchOutcome);
         var pending = await resGrain.GetPendingEscalationsAsync();
         var lmCard = Assert.Single(pending, c => c.CardType == EscalationCardType.LandmarkRatify);
+        Assert.NotNull(lmCard.ProposalId);
 
-        // Human approves Decision Card -> LM-5 breaks ground with player as verified CoOwner!
-        var resolveRes = await resGrain.ResolveEscalationAsync(lmCard.EscalationId, EscalationStatus.Approved);
-        Assert.True(resolveRes.Succeeded);
-        var launched = await coordinator.TryLaunchLandmarkFromDecisionCardAsync(ShardKeys.DefaultShardId, resId, lmCard);
-        Assert.True(launched);
+        // Verify partial approval (only initiator) does NOT start LM-5 prematurely (B1 unanimous consent!)
+        var firstVote = await coordinator.ResolveEscalationAsync(ShardKeys.DefaultShardId, resId, lmCard.EscalationId, EscalationStatus.Approved);
+        Assert.True(firstVote.Succeeded, firstVote.Message);
+
+        var lm5 = grains.GetGrain<ILandmarkGrain>(ShardKeys.LandmarkKey(ShardKeys.DefaultShardId, "LM-5"));
+        Assert.Equal(LandmarkStatus.Vacant, (await lm5.GetSnapshotAsync()).Status);
+
+        // Remaining co-owners approve their linked LandmarkRatify cards -> unanimous consent launches LM-5!
+        var propSnap = await grains.GetGrain<IProposalGrain>(lmCard.ProposalId!.Value).GetSnapshotAsync();
+        foreach (var participant in propSnap.Participants.Where(p => !string.Equals(p.ResidentId, resId, StringComparison.Ordinal)))
+        {
+            var partnerPending = await grains.GetGrain<IResidentAgentGrain>(participant.ResidentId).GetPendingEscalationsAsync();
+            var partnerCard = Assert.Single(partnerPending, c => c.ProposalId == lmCard.ProposalId);
+            var partnerVote = await coordinator.ResolveEscalationAsync(
+                ShardKeys.DefaultShardId,
+                participant.ResidentId,
+                partnerCard.EscalationId,
+                EscalationStatus.Approved);
+            Assert.True(partnerVote.Succeeded, partnerVote.Message);
+        }
+
+        Assert.Equal(LandmarkStatus.Building, (await lm5.GetSnapshotAsync()).Status);
 
         // Fast-forward 64 ticks (16 in-game hours = 16 real min at 24m/day) -> LM-5 completes & Stage 2 human chat opens!
         for (var step = 0; step < 3; step++)
@@ -554,7 +572,6 @@ public sealed class Phase4EndToEndSoakTests(ITestOutputHelper output)
             await coordinator.AdvanceWorldTicksAsync(ShardKeys.DefaultShardId, 24);
         }
 
-        var lm5 = grains.GetGrain<ILandmarkGrain>(ShardKeys.LandmarkKey(ShardKeys.DefaultShardId, "LM-5"));
         var lm5Snap = await lm5.GetSnapshotAsync();
         Assert.Equal(LandmarkStatus.Completed, lm5Snap.Status);
 

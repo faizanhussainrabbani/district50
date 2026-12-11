@@ -40,6 +40,12 @@ var tempoPreset = Enum.TryParse<ShardTempoPreset>(tempoArg, ignoreCase: true, ou
     : ShardTempoPreset.Live24MinDay;
 var timeoutSeconds = builder.Configuration.GetValue("AI:DeliberationTimeoutSeconds", defaultValue: 15);
 var webhookUrl = builder.Configuration["Notifications:WebhookUrl"];
+var userWebhooks = builder.Configuration.GetSection("Notifications:UserWebhooks").Get<Dictionary<string, string>>()
+    ?? new Dictionary<string, string>(StringComparer.Ordinal);
+
+var playtestOptions = new PlaytestOptions();
+builder.Configuration.GetSection("Playtest").Bind(playtestOptions);
+builder.Services.AddSingleton(playtestOptions);
 
 var aiProvider = builder.Configuration["AI:Provider"] ?? "DeterministicMock";
 var aiBaseUrl = builder.Configuration["AI:BaseUrl"] ?? "http://localhost:8000/v1";
@@ -104,9 +110,21 @@ if (string.Equals(storageMode, "Postgres", StringComparison.OrdinalIgnoreCase))
         {
             o.EnableLiveTickReminder = enableLiveTickReminder;
             o.TempoPreset = tempoPreset;
+            o.MaxSeatsPerSpecialty = playtestOptions.MaxSeatsPerSpecialty;
+            o.CpRefillUtcHour = playtestOptions.CpRefillUtcHour;
+            o.DevRefillCpPerInGameDay = playtestOptions.DevRefillCpPerInGameDay;
+            o.ChatNotificationCooldownMinutes = playtestOptions.ChatNotificationCooldownMinutes;
+            o.AllowedPlotIds = playtestOptions.AllowedPlotIds;
         },
         configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds,
-        configureNotifications: o => o.WebhookUrl = webhookUrl);
+        configureNotifications: o =>
+        {
+            o.WebhookUrl = webhookUrl;
+            foreach (var (uid, url) in userWebhooks)
+            {
+                o.UserWebhookUrls[uid] = url;
+            }
+        });
 }
 else
 {
@@ -115,6 +133,11 @@ else
         {
             o.EnableLiveTickReminder = enableLiveTickReminder;
             o.TempoPreset = tempoPreset;
+            o.MaxSeatsPerSpecialty = playtestOptions.MaxSeatsPerSpecialty;
+            o.CpRefillUtcHour = playtestOptions.CpRefillUtcHour;
+            o.DevRefillCpPerInGameDay = playtestOptions.DevRefillCpPerInGameDay;
+            o.ChatNotificationCooldownMinutes = playtestOptions.ChatNotificationCooldownMinutes;
+            o.AllowedPlotIds = playtestOptions.AllowedPlotIds;
         },
         configureInference: o => o.DeliberationTimeoutSeconds = timeoutSeconds);
 }
@@ -139,6 +162,7 @@ else
 }
 
 builder.Services.AddSingleton(sp => new ChatModerationService(sp.GetService<NpgsqlDataSource>()));
+builder.Services.AddSingleton(sp => new PlaytestSessionTracker(playtestOptions, sp.GetService<NpgsqlDataSource>()));
 builder.Services.AddSingleton<FoundingNeighborhoodSeeder>();
 builder.Services.AddSingleton<NeighborhoodStoryEngine>();
 builder.Services.AddSingleton<LiveNeighborhoodCoordinator>();
@@ -260,9 +284,15 @@ app.MapHealthChecks("/health");
 
 // ── Public Auth Session & Identity Endpoints (P0 Security) ──────────────────────────────────
 
-app.MapPost("/api/auth/session", async (AuthSessionRequestBody body, IGrainFactory grains, District50AuthService jwt) =>
+app.MapPost("/api/auth/session", async (
+    AuthSessionRequestBody body,
+    HttpRequest request,
+    IGrainFactory grains,
+    District50AuthService jwt,
+    PlaytestOptions pt) =>
 {
-    if (!enableDevPlaytestControls)
+    var operatorKey = request.Headers["X-Operator-Key"].ToString();
+    if (!enableDevPlaytestControls && !pt.IsValidOperatorKey(operatorKey))
     {
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
@@ -345,13 +375,14 @@ app.MapGet("/api/shards/{shardId}/timelapse", async (string shardId, long? fromT
     }
 }).CacheOutput("SpectatorTimelapse");
 
-app.MapGet("/api/shards/{shardId}/specialties", async (string shardId, IGrainFactory grains, HttpContext http) =>
+app.MapGet("/api/shards/{shardId}/specialties", async (string shardId, IGrainFactory grains, NeighborhoodOptions options, HttpContext http) =>
 {
     var sw = Stopwatch.StartNew();
     try
     {
         var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
         var counts = await neighborhood.GetSpecialtyCountsAsync();
+        var maxPerSpecialty = Math.Clamp(options.MaxSeatsPerSpecialty, 1, ShardKeys.MaxSeatsPerSpecialty);
         var result = Enum.GetValues<CraftSpecialty>()
             .Select(spec =>
             {
@@ -360,9 +391,9 @@ app.MapGet("/api/shards/{shardId}/specialties", async (string shardId, IGrainFac
                     spec,
                     BlueprintCatalog.GetProducedResource(spec),
                     occupied,
-                    ShardKeys.MaxSeatsPerSpecialty,
-                    BlueprintCatalog.IsSpecialtySeatAvailable(occupied),
-                    BlueprintCatalog.ShouldShowSpecialtyScarcityBadge(occupied));
+                    maxPerSpecialty,
+                    BlueprintCatalog.IsSpecialtySeatAvailable(occupied, maxPerSpecialty),
+                    BlueprintCatalog.ShouldShowSpecialtyScarcityBadge(occupied, maxPerSpecialty));
             })
             .ToArray();
 
@@ -425,13 +456,19 @@ app.MapGet("/api/shards/{shardId}/demo-resident", (string shardId, FoundingNeigh
     return Results.Ok(seeder.DemoResident);
 });
 
-app.MapGet("/api/shards/{shardId}/tempo", (string shardId, NeighborhoodOptions options) =>
+app.MapGet("/api/shards/{shardId}/tempo", (string shardId, NeighborhoodOptions options, PlaytestOptions pt) =>
     Results.Ok(new TempoInfoDto(
         shardId,
         options.TempoPreset,
         options.TickIntervalSeconds,
         (ShardKeys.TicksPerDay * options.TickIntervalSeconds) / 60.0,
-        enableDevPlaytestControls)));
+        enableDevPlaytestControls,
+        pt.HideDevControlsInUi,
+        pt.ScriptedDilemmas,
+        pt.WaveId,
+        options.AllowedPlotIds,
+        Math.Clamp(options.MaxSeatsPerSpecialty, 1, ShardKeys.MaxSeatsPerSpecialty),
+        Math.Clamp(options.CpRefillUtcHour, 0, 23))));
 
 app.MapGet("/api/shards/{shardId}/season", (string shardId, NeighborhoodStoryEngine story) =>
     Results.Ok(story.GetSeasonState(shardId)));
@@ -713,12 +750,13 @@ app.MapGet("/api/residents/{residentId}/sparks", async (
     }
 }).RequireAuthorization();
 
-app.MapPost("/api/residents/{residentId}/dilemmas/ensure", async (
+app.MapPost("/api/residents/{residentId}/heartbeat", async (
     string residentId,
-    bool? force,
+    HeartbeatRequestBody? body,
     ClaimsPrincipal user,
     IGrainFactory grains,
-    NeighborhoodStoryEngine story) =>
+    PlaytestSessionTracker sessions,
+    CancellationToken ct) =>
 {
     var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
     var snap = await resident.GetSnapshotAsync();
@@ -727,9 +765,36 @@ app.MapPost("/api/residents/{residentId}/dilemmas/ensure", async (
         return Results.Forbid();
     }
 
-    var card = await story.EnsureFreshDilemmaAsync(snap.ShardId, snap, force == true);
+    var session = await sessions.RecordHeartbeatAsync(
+        body?.SessionId ?? Guid.Empty,
+        snap.ShardId,
+        snap.ResidentId,
+        snap.UserId,
+        ct);
+
+    return Results.Ok(new { sessionId = session.SessionId, heartbeatCount = session.HeartbeatCount });
+}).RequireAuthorization();
+
+app.MapPost("/api/residents/{residentId}/dilemmas/ensure", async (
+    string residentId,
+    bool? force,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    NeighborhoodStoryEngine story,
+    PlaytestOptions pt) =>
+{
+    var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+    var snap = await resident.GetSnapshotAsync();
+    if (!IsOwner(user, snap))
+    {
+        return Results.Forbid();
+    }
+
+    var card = pt.ScriptedDilemmas
+        ? await story.EnsureFreshDilemmaAsync(snap.ShardId, snap, force == true)
+        : null;
     var all = await resident.GetPendingEscalationsAsync();
-    return Results.Ok(new { created = card is not null, pending = all });
+    return Results.Ok(new { created = card is not null, scriptedDilemmasEnabled = pt.ScriptedDilemmas, pending = all });
 }).RequireAuthorization();
 
 app.MapGet("/api/residents/{residentId}/escalations", async (string residentId, ClaimsPrincipal user, IGrainFactory grains) =>
@@ -759,7 +824,6 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
     ClaimsPrincipal user,
     IGrainFactory grains,
     LiveNeighborhoodCoordinator coordinator,
-    NeighborhoodStoryEngine story,
     CancellationToken ct) =>
 {
     var sw = Stopwatch.StartNew();
@@ -772,20 +836,7 @@ app.MapPost("/api/residents/{residentId}/escalations/{escalationId:guid}/resolve
             return Results.Forbid();
         }
 
-        var pending = await resident.GetPendingEscalationsAsync();
-        var matching = pending.FirstOrDefault(e => e.EscalationId == escalationId);
-        var res = await resident.ResolveEscalationAsync(escalationId, body.Decision, body.ResolutionJson);
-        if (res.Succeeded && matching is not null)
-        {
-            if (body.Decision == EscalationStatus.Approved)
-            {
-                await coordinator.TryLaunchLandmarkFromDecisionCardAsync(matching.ShardId, residentId, matching, ct);
-            }
-
-            var outcomeMsg = await story.ApplyDilemmaConsequenceAsync(matching.ShardId, snap, matching, body.Decision, ct);
-            return Results.Ok(new CommandResult(true, null, outcomeMsg));
-        }
-
+        var res = await coordinator.ResolveEscalationAsync(snap.ShardId, residentId, escalationId, body.Decision, body.ResolutionJson, ct);
         return Results.Ok(res);
     }
     finally
@@ -880,6 +931,11 @@ app.MapPost("/api/users/{userId}/notifications/{notificationId:guid}/read", (str
 }).RequireAuthorization();
 
 app.MapHub<NeighborhoodHub>("/hubs/neighborhood");
+
+if (playtestOptions.DevRefillCpPerInGameDay)
+{
+    PlaytestLog.DevCpRefillPerInGameDayEnabled(app.Logger, playtestOptions.WaveId);
+}
 
 await app.RunAsync();
 

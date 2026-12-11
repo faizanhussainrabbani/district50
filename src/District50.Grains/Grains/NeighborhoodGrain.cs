@@ -19,7 +19,15 @@ public sealed class NeighborhoodOptions
     public bool EnableLiveTickReminder { get; set; }
     public ShardTempoPreset TempoPreset { get; set; } = ShardTempoPreset.Live24MinDay;
     public string DefaultShardName { get; set; } = "Founding 50 — District 01";
+    public int MaxSeatsPerSpecialty { get; set; } = ShardKeys.MaxSeatsPerSpecialty;
+    public int CpRefillUtcHour { get; set; }
+    public bool DevRefillCpPerInGameDay { get; set; }
+    public int ChatNotificationCooldownMinutes { get; set; } = 60;
+    public int[]? AllowedPlotIds { get; set; }
     public int TickIntervalSeconds => SimulationTimeConstants.GetTickIntervalSeconds(TempoPreset);
+
+    public bool IsPlotAllowedForClaim(int plotId) =>
+        AllowedPlotIds is null || AllowedPlotIds.Length == 0 || AllowedPlotIds.Contains(plotId);
 }
 
 internal sealed class NeighborhoodGrain(
@@ -127,6 +135,27 @@ internal sealed class NeighborhoodGrain(
         return new TimelapseResponseDto(shardId, fromTick, toTick, deltas);
     }
 
+    public Task<IReadOnlyList<ProposalSnapshotDto>> GetActiveProposalsAsync() =>
+        repository.GetActiveProposalsForShardAsync(_header.ShardId);
+
+    public async Task<MapSnapshotDto> SyncFromStorageAsync()
+    {
+        var shardId = _header.ShardId;
+        foreach (var p in await repository.GetAllPlotsAsync(shardId))
+        {
+            _plots[p.PlotId] = p;
+        }
+
+        foreach (var l in await repository.GetAllLandmarksAsync(shardId))
+        {
+            _landmarks[l.LandmarkZoneId] = l;
+        }
+
+        await RecalculateAllPlotAestheticScoresAsync();
+        RebuildCachedSnapshot();
+        return _cachedSnapshot;
+    }
+
     public async Task<CommandResult> RegisterResidentSeatAsync(string residentId, string userId, CraftSpecialty specialty, int plotId)
     {
         if (!NeighborhoodGrid.IsValidPlotId(plotId))
@@ -134,15 +163,21 @@ internal sealed class NeighborhoodGrain(
             return CommandResult.Fail("INVALID_PLOT_ID", $"Plot {plotId} is out of bounds.");
         }
 
+        if (!options.IsPlotAllowedForClaim(plotId))
+        {
+            return CommandResult.Fail("PLOT_RESERVED", $"Plot {plotId} is reserved for a later Founding 50 wave.");
+        }
+
         if (_roster.Count >= _header.MaxSeats)
         {
             return CommandResult.Fail("SHARD_FULL", $"Shard '{_header.ShardId}' has reached its {_header.MaxSeats}-seat cap.");
         }
 
+        var maxPerSpecialty = Math.Clamp(options.MaxSeatsPerSpecialty, 1, ShardKeys.MaxSeatsPerSpecialty);
         var specialtyCount = _roster.Values.Count(r => r.Specialty == specialty);
-        if (!BlueprintCatalog.IsSpecialtySeatAvailable(specialtyCount))
+        if (!BlueprintCatalog.IsSpecialtySeatAvailable(specialtyCount, maxPerSpecialty))
         {
-            return CommandResult.Fail("SPECIALTY_CAP_REACHED", $"Craft specialty {specialty} has reached the {ShardKeys.MaxSeatsPerSpecialty}-seat cap.");
+            return CommandResult.Fail("SPECIALTY_CAP_REACHED", $"Craft specialty {specialty} has reached the {maxPerSpecialty}-seat cap.");
         }
 
         var plotGrain = GrainFactory.GetGrain<IPlotGrain>(ShardKeys.PlotKey(_header.ShardId, plotId));
@@ -276,14 +311,22 @@ internal sealed class NeighborhoodGrain(
             }
         }
 
-        // 4. Expire elapsed open proposals (guaranteed escrow refunds)
+        // 4. Expire elapsed open proposals (guaranteed escrow refunds + dismiss stale escalations)
         var openProposals = await repository.GetActiveProposalsForShardAsync(shardId);
         foreach (var prop in openProposals)
         {
             if (tickNumber >= prop.ExpiresAtTick)
             {
                 var propGrain = GrainFactory.GetGrain<IProposalGrain>(prop.ProposalId);
-                await propGrain.ExpireIfElapsedAsync(tickNumber);
+                var expired = await propGrain.ExpireIfElapsedAsync(tickNumber);
+                if (expired)
+                {
+                    foreach (var participant in prop.Participants)
+                    {
+                        var agent = GrainFactory.GetGrain<IResidentAgentGrain>(participant.ResidentId);
+                        await agent.DismissProposalEscalationAsync(prop.ProposalId, EscalationStatus.Expired);
+                    }
+                }
             }
         }
 
@@ -370,7 +413,7 @@ internal sealed class NeighborhoodGrain(
         if (string.Equals(reminderName, ShardTickReminderName, StringComparison.Ordinal)
             && options.TickIntervalSeconds >= 60)
         {
-            var nextTick = Math.Max(_header.CurrentTick + 1, clock.CurrentTick);
+            var nextTick = _header.CurrentTick + 1;
             GrainsLog.AdvancingLiveTick(logger, _header.ShardId, nextTick);
             await AdvanceTickAsync(nextTick);
         }
