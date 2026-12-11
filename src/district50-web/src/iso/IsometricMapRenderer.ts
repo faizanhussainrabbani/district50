@@ -12,7 +12,7 @@ import {
 export type MapSetting = 'tabletop' | 'coastal';
 export type LightMode = 'auto' | 'day' | 'dusk' | 'twilight';
 type EffectiveLightPhase = 'day' | 'dusk' | 'twilight';
-type SpriteKey = 'timber' | 'cottage' | 'brutalist' | 'neon' | 'vacant' | 'pavilion' | 'conservatory';
+type SpriteKey = 'timber' | 'cottage' | 'brutalist' | 'neon' | 'vacant' | 'pavilion' | 'conservatory' | 'cinema' | 'court';
 
 interface SpriteMetrics {
   url: string;
@@ -63,6 +63,18 @@ const SPRITE_SPECS: Record<SpriteKey, SpriteMetrics> = {
     plinthSpanX: 305.0,
     anchorX: 0.4984,
     anchorYGrass: 0.9222,
+  },
+  cinema: {
+    url: '/assets/sprites/landmark-cinema.png',
+    plinthSpanX: 343.0,
+    anchorX: 0.486,
+    anchorYGrass: 0.9268,
+  },
+  court: {
+    url: '/assets/sprites/landmark-court.png',
+    plinthSpanX: 358.0,
+    anchorX: 0.4973,
+    anchorYGrass: 0.9367,
   },
 };
 
@@ -1259,10 +1271,13 @@ export class IsometricMapRenderer {
 
   private getLandmarkSpriteKey(lm: LandmarkSnapshot): SpriteKey | null {
     if (lm.status !== 'COMPLETED' && lm.status !== 'BUILDING') return null;
-    if (lm.blueprintId === 'LM_NEIGHBORHOOD_COURT' || lm.blueprintId === 'LM_ROOFTOP_CINEMA') {
-      return null;
-    }
     const key = `${lm.landmarkZoneId} ${lm.blueprintId ?? ''}`.toUpperCase();
+    if (key.includes('CINEMA') || key.includes('LM-3')) {
+      return 'cinema';
+    }
+    if (key.includes('COURT') || key.includes('LM-5')) {
+      return 'court';
+    }
     if (key.includes('CONSERVATORY') || key.includes('BOTANICAL') || key.includes('PARK') || key.includes('LM-2') || key.includes('LM-7')) {
       return 'conservatory';
     }

@@ -587,6 +587,12 @@ function getPlotMiniature(plot: PlotSnapshot): string {
 
 function getLandmarkMiniature(lm: LandmarkSnapshot): string {
   const key = `${lm.landmarkZoneId} ${lm.blueprintId ?? ''}`.toUpperCase();
+  if (key.includes('CINEMA') || key.includes('LM-3')) {
+    return '/assets/houses/landmark-cinema.jpg';
+  }
+  if (key.includes('COURT') || key.includes('LM-5')) {
+    return '/assets/houses/landmark-court.jpg';
+  }
   if (key.includes('CONSERVATORY') || key.includes('BOTANICAL') || key.includes('PARK') || key.includes('LM-2') || key.includes('LM-7')) {
     return '/assets/houses/landmark-conservatory.jpg';
   }
@@ -1055,7 +1061,7 @@ function renderResidentPanel(): void {
     )
     .join('');
 
-  // ── TAB 2: 5-Material Barter Ledger (Icons + Progress Bar + Low Highlight + Deltas) ──
+  // ── TAB 2: 5-Material Barter Ledger + Direct Barter Order (-1 CP) ──
   el('res-inventory-grid').innerHTML = res.inventory
     .map((i) => {
       const meta = RESOURCE_META[i.resource] ?? { label: i.resource, icon: '📦' };
@@ -1077,6 +1083,88 @@ function renderResidentPanel(): void {
       </div>`;
     })
     .join('');
+
+  const specialtyResourceMap: Record<CraftSpecialty, ResourceType> = {
+    TIMBERCRAFT: 'TIMBER',
+    MASONRY: 'STONE',
+    LANDSCAPING: 'FLORA',
+    ACOUSTICS_VENUES: 'ACOUSTICS',
+    URBAN_LOGISTICS: 'TRANSIT_KIT',
+  };
+  const ownRes = specialtyResourceMap[res.specialty] ?? 'TIMBER';
+  const ownEntry = res.inventory.find((i) => i.resource === ownRes);
+  const ownAvail = ownEntry?.availableQty ?? 0;
+  const ownMeta = RESOURCE_META[ownRes] ?? { label: ownRes, icon: '🪵' };
+  const swapQty = ownAvail >= 60 ? 8 : Math.min(6, ownAvail);
+  const canBarter = res.civicEnergy >= 1 && ownAvail >= 2;
+
+  el('quick-barter-prompt').innerHTML =
+    canBarter
+      ? `Offer <strong>${swapQty} ${ownMeta.label}</strong> (you have ${ownAvail}) for a neighbor's surplus:`
+      : res.civicEnergy < 1
+        ? `0 / 10 Civic Energy remaining today — refills at 00:00 UTC.`
+        : `Need at least 2 ${ownMeta.label} to offer a barter swap.`;
+
+  const barterBtnsEl = el('quick-barter-btns');
+  const targets = res.inventory.filter((i) => i.resource !== ownRes);
+  barterBtnsEl.innerHTML = targets
+    .map((item) => {
+      const meta = RESOURCE_META[item.resource] ?? { label: item.resource, icon: '📦' };
+      const headroom = 100 - (item.availableQty + item.escrowedQty);
+      const effectiveQty = Math.min(swapQty, headroom);
+      const disabled = !canBarter || effectiveQty < 2;
+      const isNeeded = item.availableQty <= 8;
+      return `
+        <button type="button" class="barter-btn ${isNeeded ? 'needed' : ''}" data-barter-req="${item.resource}" data-barter-qty="${Math.max(2, effectiveQty)}" ${disabled ? 'disabled' : ''}>
+          <span>${meta.icon} ${meta.label}</span>
+          <span class="barter-qty-tag">${effectiveQty >= 2 ? `+${effectiveQty}` : 'Full'}</span>
+        </button>`;
+    })
+    .join('');
+
+  barterBtnsEl.querySelectorAll<HTMLButtonElement>('[data-barter-req]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.resident) return;
+      const reqRes = btn.dataset.barterReq as ResourceType;
+      const qty = Number(btn.dataset.barterQty ?? '6');
+      const fb = el('quick-barter-feedback');
+      btn.disabled = true;
+      try {
+        const outcome = await client.executeDirectBarter(state.resident.residentId, reqRes, qty);
+        fb.textContent = outcome.summary;
+        fb.classList.remove('hidden');
+        fb.classList.toggle('error', !outcome.succeeded);
+        if (outcome.succeeded) {
+          sound.playCelebrate();
+          if (outcome.resourceDeltas) {
+            state.recentDeltas = outcome.resourceDeltas;
+            window.setTimeout(() => {
+              state.recentDeltas = {};
+              if (state.mode === 'resident' && !state.selected) renderResidentPanel();
+            }, 6000);
+          }
+          state.localActivity.unshift({
+            id: `barter-${Date.now()}`,
+            icon: '🤝',
+            text: outcome.summary,
+            sub: state.map ? formatTickClock(state.map.currentTick) : 'Just now',
+            fresh: true,
+          });
+          state.localActivity = state.localActivity.slice(0, 8);
+          await refreshResidentState();
+          await refreshMapAndTimelapse();
+          showToast(outcome.summary);
+        } else {
+          btn.disabled = false;
+        }
+      } catch (err) {
+        fb.textContent = err instanceof Error ? err.message : 'Barter trade failed.';
+        fb.classList.remove('hidden');
+        fb.classList.add('error');
+        btn.disabled = false;
+      }
+    });
+  });
 
   // ── TAB 3: Neighbor Sparks + Stage 2 Co-Owned Landmark Hangouts + Zoning Districts ──
   renderNeighborSparks();
@@ -1822,6 +1910,47 @@ function bindUiEvents(): void {
   }
   updateMapStyleButtons();
 
+  // In-game Player Guide (? Guide) modal controls
+  const setGuideTab = (tab: 'basics' | 'start' | 'daily') => {
+    document.querySelectorAll<HTMLButtonElement>('.guide-tab').forEach((btn) => {
+      const active = btn.dataset.guideTab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    el('guide-pane-basics').classList.toggle('hidden', tab !== 'basics');
+    el('guide-pane-start').classList.toggle('hidden', tab !== 'start');
+    el('guide-pane-daily').classList.toggle('hidden', tab !== 'daily');
+  };
+
+  const openGuideModal = (initialTab: 'basics' | 'start' | 'daily' = 'basics') => {
+    setGuideTab(initialTab);
+    const isSignedIn = state.mode === 'resident' && Boolean(state.resident);
+    el('btn-guide-claim').classList.toggle('hidden', isSignedIn);
+    el('guide-modal').classList.remove('hidden');
+    sound.playTap();
+  };
+
+  const closeGuideModal = () => el('guide-modal').classList.add('hidden');
+
+  el('btn-open-guide').addEventListener('click', () => openGuideModal('basics'));
+  el('btn-close-guide').addEventListener('click', closeGuideModal);
+  el('btn-guide-done').addEventListener('click', closeGuideModal);
+  el('btn-guide-claim').addEventListener('click', () => {
+    closeGuideModal();
+    void openOnboardingModal();
+  });
+  el('guide-modal').addEventListener('click', (ev) => {
+    if (ev.target === el('guide-modal')) {
+      closeGuideModal();
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>('.guide-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sound.playTap();
+      setGuideTab((btn.dataset.guideTab as 'basics' | 'start' | 'daily') ?? 'basics');
+    });
+  });
+
   // Morning Gazette & House Showcase modal controls
   el('btn-open-gazette').addEventListener('click', () => void openMorningGazette());
   el('btn-close-gazette').addEventListener('click', () => el('gazette-modal').classList.add('hidden'));
@@ -1835,6 +1964,7 @@ function bindUiEvents(): void {
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       closeHouseShowcase();
+      closeGuideModal();
       el('gazette-modal').classList.add('hidden');
     }
   });
@@ -2021,8 +2151,13 @@ function bindUiEvents(): void {
       renderAgentVoiceBox();
       await refreshResidentState();
 
-      // Fallback poll if SignalR WebSocket wasn't connected (HTTP-only clients still see Gemma 4's reply!)
+      // Refresh inventory & speech shortly after steering so any barter follow-through & Gemma 4 reply appear live
       const targetRid = state.resident.residentId;
+      window.setTimeout(async () => {
+        if (state.resident?.residentId === targetRid) {
+          await refreshResidentState();
+        }
+      }, 1800);
       window.setTimeout(async () => {
         if (state.lastAgentVoice?.thinking) {
           const speeches = await client.fetchRecentSpeech(state.shardId);
@@ -2195,6 +2330,10 @@ async function bootstrap(): Promise<void> {
       await openMorningGazette();
     }
 
+    if (urlParams.get('guide') === '1') {
+      el('btn-open-guide').click();
+    }
+
     const initialPlotParam = urlParams.get('plot');
     const initialLandmarkParam = urlParams.get('landmark');
     const openShowcaseParam = urlParams.get('showcase') === '1';
@@ -2255,8 +2394,10 @@ async function bootstrap(): Promise<void> {
   window.setInterval(() => {
     if (state.mode === 'spectator' && !state.tlPlaying) {
       void refreshMapAndTimelapse();
+    } else if (state.mode === 'resident' && state.resident && !state.tlPlaying) {
+      void refreshResidentState();
     }
-  }, 3000);
+  }, 12000);
 }
 
 void bootstrap();

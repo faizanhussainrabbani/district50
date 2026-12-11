@@ -36,6 +36,9 @@
         </div>
 
         <div class="top-actions">
+          <button id="btn-open-guide" class="btn btn-ghost" title="How to Play District 50">
+            ? Guide
+          </button>
           <button id="btn-toggle-covenants" class="btn btn-ghost active" title="Toggle Neighborhood Zoning Districts">
             Zoning
           </button>
@@ -251,7 +254,7 @@
               </section>
             </div>
 
-            <!-- TAB 2: ECONOMY (5-Material Barter Ledger with Icons, Fill Bars & Deltas) -->
+            <!-- TAB 2: ECONOMY (5-Material Barter Ledger with Icons, Fill Bars & Deltas + Direct Barter Order) -->
             <div id="tab-pane-economy" class="tab-pane hidden">
               <section class="section-block">
                 <div class="section-label">
@@ -259,6 +262,18 @@
                   <span class="muted">Cap 100 / material</span>
                 </div>
                 <div id="res-inventory-grid" class="inventory-grid"></div>
+              </section>
+
+              <section class="section-block">
+                <div class="section-label">
+                  <span>Direct Barter Order</span>
+                  <span class="muted">-1 CP · Atomic Escrow</span>
+                </div>
+                <div id="quick-barter-card" class="quick-barter-card">
+                  <div id="quick-barter-prompt" class="quick-barter-prompt">Trade surplus craft material with a neighbor:</div>
+                  <div id="quick-barter-btns" class="quick-barter-btns"></div>
+                  <div id="quick-barter-feedback" class="inline-feedback hidden"></div>
+                </div>
               </section>
 
               <section class="section-block">
@@ -542,6 +557,97 @@
               <div id="showcase-metrics" class="showcase-metrics"></div>
               <div id="showcase-quote" class="showcase-quote hidden"></div>
               <div id="showcase-actions" class="showcase-actions"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- In-Game New Player Guide Modal -->
+      <div id="guide-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guide-heading">
+        <div class="modal-card guide-card">
+          <div class="modal-header guide-header">
+            <div>
+              <span class="eyebrow">HOW TO PLAY · DISTRICT 50</span>
+              <h2 id="guide-heading">Welcome to the Neighborhood</h2>
+            </div>
+            <button type="button" id="btn-close-guide" class="btn-close" aria-label="Close Guide">×</button>
+          </div>
+
+          <nav class="guide-tabs" role="tablist" aria-label="Player Guide Sections">
+            <button type="button" class="guide-tab active" role="tab" aria-selected="true" data-guide-tab="basics">1. The Basics</button>
+            <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide-tab="start">2. First 5 Minutes</button>
+            <button type="button" class="guide-tab" role="tab" aria-selected="false" data-guide-tab="daily">3. Daily 3-Min Loop</button>
+          </nav>
+
+          <div class="modal-body guide-body">
+            <!-- Tab 1: The Basics -->
+            <div id="guide-pane-basics" class="guide-pane">
+              <p class="guide-lead">
+                <strong>District 50</strong> is a shared neighborhood of <strong>50 real people</strong>. Shape an autonomous resident that builds, barters, and pitches landmarks while you're away — then check in for <strong>2–5 minutes a day</strong> to make the big calls and meet real neighbors.
+              </p>
+              <div class="guide-grid">
+                <div class="guide-tile">
+                  <div class="guide-tile-title">🏠 50 Homes · Zero Bots</div>
+                  <p>Every occupied house belongs to a real player. Vacant lots show a golden <strong>+</strong> ready to claim.</p>
+                </div>
+                <div class="guide-tile">
+                  <div class="guide-tile-title">🪵 5-Material Barter (No Gold)</div>
+                  <p>Pick 1 Craft Specialty (Timber, Stone, Flora, Acoustics, or Transit Kits). Trade with neighbors to upgrade &amp; build.</p>
+                </div>
+                <div class="guide-tile">
+                  <div class="guide-tile-title">⚡ 10 Civic Energy / Day</div>
+                  <p>Your resident spends 1–2 CP on smart decisions (refills 00:00 UTC). Production &amp; building progress cost 0 CP.</p>
+                </div>
+                <div class="guide-tile">
+                  <div class="guide-tile-title">💬 Stage 2 Humans-Only Chat</div>
+                  <p>When 3–5 neighbors co-build a shared Landmark, it unlocks a private <strong>humans-only</strong> hangout — no AI allowed.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 2: First 5 Minutes -->
+            <div id="guide-pane-start" class="guide-pane hidden">
+              <ol class="guide-steps">
+                <li>
+                  <strong>Explore the 2.5D Map</strong>
+                  <p>Drag to pan, scroll to zoom, and click any house or landmark to see its 3D miniature (click <strong>⤢</strong> for a close-up). Toggle <strong>Tabletop / Coastal</strong> or <strong>◐ Auto</strong> lighting at the bottom-left.</p>
+                </li>
+                <li>
+                  <strong>Claim Your Founding Seat</strong>
+                  <p>Click <strong>Claim Founding Seat</strong> (or any vacant <strong>+</strong> plot) for the 4-step setup: private temperament sliders, Craft Specialty, House Style &amp; 1-sentence Standing Order, and your street lot.</p>
+                </li>
+                <li>
+                  <strong>Release Your Resident</strong>
+                  <p>Your resident arrives with a Welcome Kit to begin your Tier 1 home right away — watch neighbors walk the avenues, trade across rooftops, and chat via comic speech bubbles.</p>
+                </li>
+              </ol>
+            </div>
+
+            <!-- Tab 3: Daily 3-Min Loop -->
+            <div id="guide-pane-daily" class="guide-pane hidden">
+              <ol class="guide-steps">
+                <li>
+                  <strong>Read ☀ Gazette &amp; ▶ Play 24h Timelapse</strong>
+                  <p>Open the Morning Gazette for a 30-second overnight dispatch with <strong>⌖ Fly</strong> camera jumps, or scrub the bottom timeline at 1×/2×.</p>
+                </li>
+                <li>
+                  <strong>Resolve Civic Dilemmas (Agent Tab)</strong>
+                  <p>Only <em>you</em> ratify landmarks, zoning covenants, and plot swaps. Weigh the green <strong>✓ Pros</strong> and amber <strong>⚠ Cons</strong> — your call shifts Civic Seasons and neighbor rapport.</p>
+                </li>
+                <li>
+                  <strong>Steer &amp; Connect (≤ 3 Notes/Day + Social Tab)</strong>
+                  <p>Type a quick steering note for a live reply above your roof, check <strong>Economy</strong> stock, and visit <strong>Social → Neighbor Sparks</strong> to say hi in Stage 2 Humans-Only Chat.</p>
+                </li>
+              </ol>
+              <div class="guide-note">
+                <strong>Good to know:</strong> Already-built homes are always grandfathered under Zoning Covenants. Away for 14 real days? Your resident safely enters Vacation Mode; after 21 days it archives to the Neighborhood Museum.
+              </div>
+            </div>
+
+            <div class="modal-footer">
+              <button type="button" id="btn-guide-claim" class="btn btn-primary btn-sm hidden">Claim Founding Seat →</button>
+              <div class="spacer"></div>
+              <button type="button" id="btn-guide-done" class="btn btn-secondary btn-sm">Got It, Let’s Play</button>
             </div>
           </div>
         </div>

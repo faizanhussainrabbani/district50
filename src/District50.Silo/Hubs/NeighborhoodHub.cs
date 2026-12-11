@@ -109,8 +109,9 @@ public sealed class NeighborhoodHub(
             var result = await grain.SubmitHumanDirectiveAsync(rawDirectiveText, DirectiveKind.DailySteering);
             if (result.Succeeded)
             {
-                // Fire-and-forget async Gemma 4 steering reaction (strictly non-blocking NFR-01!)
+                // Fire-and-forget async Gemma 4 steering reaction + barter follow-through (strictly non-blocking NFR-01!)
                 storyEngine?.QueueSteeringReaction(snapshot, rawDirectiveText);
+                coordinator?.QueueDirectiveBarterFollowUp(snapshot, rawDirectiveText);
             }
 
             return result;

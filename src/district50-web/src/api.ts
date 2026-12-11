@@ -256,6 +256,22 @@ export class District50Client {
     });
   }
 
+  async executeDirectBarter(
+    residentId: string,
+    requestResource: string,
+    quantity = 6,
+  ): Promise<AgentTurnOutcome> {
+    return this.measure('http.direct_barter', async () => {
+      const res = await fetch(`/api/residents/${encodeURIComponent(residentId)}/barter`, {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ requestResource, quantity }),
+      });
+      if (!res.ok) throw new Error(`Barter HTTP ${res.status}`);
+      return (await res.json()) as AgentTurnOutcome;
+    });
+  }
+
   async advanceDevTicks(shardId: string, ticks: number): Promise<MapSnapshot> {
     return this.measure('dev.advance_ticks', async () => {
       const res = await fetch(

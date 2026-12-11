@@ -601,7 +601,8 @@ app.MapPost("/api/residents/{residentId}/directives", async (
     DirectiveSubmissionBody body,
     ClaimsPrincipal user,
     IGrainFactory grains,
-    NeighborhoodStoryEngine story) =>
+    NeighborhoodStoryEngine story,
+    LiveNeighborhoodCoordinator coordinator) =>
 {
     var sw = Stopwatch.StartNew();
     try
@@ -616,8 +617,9 @@ app.MapPost("/api/residents/{residentId}/directives", async (
         var res = await resident.SubmitHumanDirectiveAsync(body.Text, DirectiveKind.DailySteering);
         if (res.Succeeded)
         {
-            // Non-blocking Gemma 4 reaction -> live speech bubble over plot (NFR-01 safe)
+            // Non-blocking Gemma 4 reaction + trade follow-through (NFR-01 safe)
             story.QueueSteeringReaction(snap, body.Text);
+            coordinator.QueueDirectiveBarterFollowUp(snap, body.Text);
         }
 
         return Results.Ok(res);
@@ -625,6 +627,40 @@ app.MapPost("/api/residents/{residentId}/directives", async (
     finally
     {
         District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.submit_directive"));
+    }
+}).RequireAuthorization();
+
+app.MapPost("/api/residents/{residentId}/barter", async (
+    string residentId,
+    DirectBarterBody body,
+    ClaimsPrincipal user,
+    IGrainFactory grains,
+    LiveNeighborhoodCoordinator coordinator,
+    CancellationToken ct) =>
+{
+    var sw = Stopwatch.StartNew();
+    try
+    {
+        var resident = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var snap = await resident.GetSnapshotAsync();
+        if (!IsOwner(user, snap))
+        {
+            return Results.Forbid();
+        }
+
+        var outcome = await coordinator.ExecuteTargetedBarterAsync(
+            snap.ShardId,
+            residentId,
+            body.RequestResource,
+            body.Quantity,
+            consumeCp: true,
+            ct);
+
+        return Results.Ok(outcome);
+    }
+    finally
+    {
+        District50Telemetry.FastPathDurationMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("op", "http.direct_barter"));
     }
 }).RequireAuthorization();
 

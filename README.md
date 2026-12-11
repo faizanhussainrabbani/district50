@@ -2,6 +2,8 @@
   <img src="./docs/assets/d50-banner.svg" alt="District 50 — Agent-Native Aerial Social Neighborhood Banner" width="100%" />
 </p>
 
+> **New to District 50?** Read the plain-English [**How to Play Guide (`docs/HOW-TO-PLAY.md`)**](./docs/HOW-TO-PLAY.md) (also available anytime via the **`? Guide`** button inside the game).
+
 > **Status:** Full Brain-First Stack + Living-World 2.5D Client Complete — Real JWT Bearer Auth, Durable PostgreSQL 17 + `pgvector 0.8.7`, Real Local CPU ONNX `nomic-embed-text-v1.5` (`P95 = 9.47 ms`), Real Apple Silicon Metal `Gemma 4 E2B` (`100%` 9-action JSON Schema · `~80%` KV Prefix Cache · `3.17 ms` non-blocking enqueue), `P95 = 19.81 ms` across 50 Active SignalR Residents + `P95 = 9.55 ms` across 500 Spectators · `113 / 113` tests passing
 
 <p align="center">
@@ -355,5 +357,6 @@ Monetization never sells extra Civic Energy or zoning votes:
 
 ## 12. Canonical Specifications & ADRs
 
+- **Player Guide:** [HOW-TO-PLAY.md](./docs/HOW-TO-PLAY.md)
 - **Specifications:** [MASTER_SPEC.md](./docs/MASTER_SPEC.md) · [01-PRD.md](./docs/01-PRD.md) · [02-SRS.md](./docs/02-SRS.md) · [03-TECHNICAL-ARCHITECTURE.md](./docs/03-TECHNICAL-ARCHITECTURE.md) · [04-BUSINESS-MODEL.md](./docs/04-BUSINESS-MODEL.md) · [05-ROADMAP-AND-HANDOFF.md](./docs/05-ROADMAP-AND-HANDOFF.md) · [06-GAME-RULES-AND-ECONOMY.md](./docs/06-GAME-RULES-AND-ECONOMY.md)
 - **ADRs:** [001-orleans-dual-loop-and-escrow.md](./docs/adr/001-orleans-dual-loop-and-escrow.md) · [002-two-tier-postgres-pgvector-persistence.md](./docs/adr/002-two-tier-postgres-pgvector-persistence.md) · [003-vllm-guided-decoding-and-prompt-safety.md](./docs/adr/003-vllm-guided-decoding-and-prompt-safety.md) · [004-local-macos-and-vllm-inference.md](./docs/adr/004-local-macos-and-vllm-inference.md)

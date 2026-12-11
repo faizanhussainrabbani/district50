@@ -46,6 +46,7 @@ public sealed partial class LiveNeighborhoodCoordinator(
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private long _lastObservedTick;
+    private int _autoTurnCursor;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -71,10 +72,16 @@ public sealed partial class LiveNeighborhoodCoordinator(
                     {
                         _lastObservedTick = map.CurrentTick;
 
-                        // Every 4 ticks (1 in-game hour = 1 real minute at 24m/day), run gentle autonomous activity
-                        // for newly claimed Tier-0 plots so players immediately see their agent trade & break ground.
+                        // Every 4 ticks (1 in-game hour = 1 real minute at 24m/day), run authentic autonomous turns
+                        // across active residents (strictly obeying NFR-07 real-24h CP limits!):
+                        //   1) Newly claimed Tier-0 plots break ground right away
+                        //   2) Residents with surplus specialty stock (e.g. near 100 cap) or upgrade needs
+                        //      organically barter with complementary neighbors and upgrade Tier 1 -> 2 -> 3!
                         if (map.CurrentTick % SimulationTimeConstants.TicksPerProductionCycle == 0)
                         {
+                            var ran = 0;
+                            const int maxTurnsPerCycle = 3;
+
                             var tier0Plots = map.Plots
                                 .Where(p => p.OwnerResidentId is not null && p.Tier == 0 && p.BuildProgress <= 0.0)
                                 .Take(2)
@@ -83,6 +90,56 @@ public sealed partial class LiveNeighborhoodCoordinator(
                             foreach (var p in tier0Plots)
                             {
                                 await ExecuteAutonomousAgentTurnAsync(shardId, p.OwnerResidentId!, consumeCp: true, stoppingToken);
+                                ran++;
+                            }
+
+                            if (ran < maxTurnsPerCycle)
+                            {
+                                var candidates = new List<(string ResidentId, int Priority)>();
+                                var occupied = map.Plots
+                                    .Where(p => p.OwnerResidentId is not null && p.Tier >= 1 && p.BuildProgress is <= 0.0 or >= 1.0)
+                                    .OrderBy(p => p.PlotId)
+                                    .ToArray();
+
+                                if (occupied.Length > 0)
+                                {
+                                    var startIdx = _autoTurnCursor % occupied.Length;
+                                    _autoTurnCursor = (startIdx + 6) % occupied.Length;
+
+                                    // Inspect a rolling window of residents (always including anyone sitting near the 100 cap!)
+                                    for (var offset = 0; offset < occupied.Length; offset++)
+                                    {
+                                        var p = occupied[(startIdx + offset) % occupied.Length];
+                                        var rid = p.OwnerResidentId!;
+                                        var rSnap = await grains.GetGrain<IResidentAgentGrain>(rid).GetSnapshotAsync();
+                                        if (rSnap.Status != ResidentStatus.Active || rSnap.CivicEnergy < 1)
+                                        {
+                                            continue;
+                                        }
+
+                                        var ownRes = BlueprintCatalog.GetProducedResource(rSnap.Specialty);
+                                        var ownQty = rSnap.Inventory.Single(i => i.Resource == ownRes).AvailableQty;
+                                        var minOther = rSnap.Inventory.Where(i => i.Resource != ownRes).Min(i => i.AvailableQty);
+
+                                        // Prioritize residents overflowing their specialty cap (>= 80) or sitting on surplus with scarce goods
+                                        var priority = ownQty >= 80 && minOther <= 40
+                                            ? 100 + ownQty - minOther
+                                            : ownQty >= 20 && (minOther <= 16 || p.Tier < 3)
+                                                ? 40 + ownQty - minOther
+                                                : 0;
+
+                                        if (priority > 0)
+                                        {
+                                            candidates.Add((rid, priority));
+                                        }
+                                    }
+
+                                    foreach (var candidate in candidates.OrderByDescending(c => c.Priority).Take(maxTurnsPerCycle - ran))
+                                    {
+                                        await ExecuteAutonomousAgentTurnAsync(shardId, candidate.ResidentId, consumeCp: true, stoppingToken);
+                                        ran++;
+                                    }
+                                }
                             }
 
                             map = await neighborhood.GetMapSnapshotAsync();
@@ -274,6 +331,128 @@ public sealed partial class LiveNeighborhoodCoordinator(
     }
 
     /// <summary>
+    /// Executes a direct player-ordered barter swap of the resident's surplus specialty material
+    /// for a requested scarce material via atomic IProposalGrain escrow (-1 CP per NFR-07).
+    /// </summary>
+    public async Task<AgentTurnOutcomeDto> ExecuteTargetedBarterAsync(
+        string shardId,
+        string residentId,
+        ResourceType requestResource,
+        int quantity = 6,
+        bool consumeCp = true,
+        CancellationToken ct = default)
+    {
+        var neighborhood = grains.GetGrain<INeighborhoodGrain>(shardId);
+        var map = await neighborhood.GetMapSnapshotAsync();
+        var resGrain = grains.GetGrain<IResidentAgentGrain>(residentId);
+        var resident = await resGrain.GetSnapshotAsync();
+
+        if (resident.Status != ResidentStatus.Active)
+        {
+            return new AgentTurnOutcomeDto(false, "SKIPPED", $"Resident is currently {resident.Status}.", resident.CivicEnergy, map.CurrentTick);
+        }
+
+        if (consumeCp && resident.CivicEnergy < 1)
+        {
+            return new AgentTurnOutcomeDto(
+                false,
+                "OUT_OF_CP",
+                "0 / 10 Civic Energy remaining today (refills at 00:00 UTC).",
+                resident.CivicEnergy,
+                map.CurrentTick);
+        }
+
+        var offerResource = BlueprintCatalog.GetProducedResource(resident.Specialty);
+        if (offerResource == requestResource)
+        {
+            return new AgentTurnOutcomeDto(
+                false,
+                "INVALID_TRADE",
+                $"You already craft {FormatResourceName(offerResource)} — pick one of the other 4 materials to trade for.",
+                resident.CivicEnergy,
+                map.CurrentTick);
+        }
+
+        var offerAvail = resident.Inventory.Single(i => i.Resource == offerResource).AvailableQty;
+        var clampedQty = Math.Clamp(quantity, 2, Math.Min(12, offerAvail));
+        if (offerAvail < 2)
+        {
+            return new AgentTurnOutcomeDto(
+                false,
+                "INSUFFICIENT_SURPLUS",
+                $"You need at least 2 {FormatResourceName(offerResource)} available to offer a barter swap.",
+                resident.CivicEnergy,
+                map.CurrentTick);
+        }
+
+        var outcome = await ExecuteDirectEscrowBarterAsync(shardId, map, resident, offerResource, requestResource, clampedQty, consumeCp, ct);
+        if (outcome is not null)
+        {
+            return outcome;
+        }
+
+        return new AgentTurnOutcomeDto(
+            false,
+            "NO_PARTNER",
+            $"No neighbor currently has spare {FormatResourceName(requestResource)} and headroom for {FormatResourceName(offerResource)}.",
+            resident.CivicEnergy,
+            map.CurrentTick);
+    }
+
+    /// <summary>
+    /// Non-blocking async follow-through when a player sends a steering note mentioning bartering or upgrading
+    /// (strictly obeys NFR-01 fast path and NFR-07 daily CP limits).
+    /// </summary>
+    public void QueueDirectiveBarterFollowUp(ResidentSnapshotDto resident, string rawDirectiveText)
+    {
+        if (resident.Status != ResidentStatus.Active || resident.CivicEnergy < 1 || string.IsNullOrWhiteSpace(rawDirectiveText))
+        {
+            return;
+        }
+
+        var text = rawDirectiveText.ToLowerInvariant();
+        var mentionsTrade = text.Contains("trade", StringComparison.Ordinal)
+            || text.Contains("barter", StringComparison.Ordinal)
+            || text.Contains("swap", StringComparison.Ordinal)
+            || text.Contains("exchange", StringComparison.Ordinal);
+        var mentionsBuild = text.Contains("build", StringComparison.Ordinal)
+            || text.Contains("upgrade", StringComparison.Ordinal);
+
+        if (!mentionsTrade && !mentionsBuild)
+        {
+            return;
+        }
+
+        var ownResource = BlueprintCatalog.GetProducedResource(resident.Specialty);
+        ResourceType? requested = null;
+        if (text.Contains("flora", StringComparison.Ordinal) && ownResource != ResourceType.Flora) requested = ResourceType.Flora;
+        else if (text.Contains("stone", StringComparison.Ordinal) && ownResource != ResourceType.Stone) requested = ResourceType.Stone;
+        else if (text.Contains("acoustic", StringComparison.Ordinal) && ownResource != ResourceType.Acoustics) requested = ResourceType.Acoustics;
+        else if (text.Contains("transit", StringComparison.Ordinal) && ownResource != ResourceType.TransitKit) requested = ResourceType.TransitKit;
+        else if (text.Contains("timber", StringComparison.Ordinal) && ownResource != ResourceType.Timber) requested = ResourceType.Timber;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(650, CancellationToken.None);
+                if (mentionsTrade && requested.HasValue)
+                {
+                    await ExecuteTargetedBarterAsync(resident.ShardId, resident.ResidentId, requested.Value, 6, consumeCp: true, CancellationToken.None);
+                }
+                else
+                {
+                    await ExecuteAutonomousAgentTurnAsync(resident.ShardId, resident.ResidentId, consumeCp: true, CancellationToken.None);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogLiveLoopError(logger, ex);
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
     /// Fast-forwards N world ticks (clamped 1..24) for interactive dev playtesting without bypassing real-day NFR-07/FR-11 clocks.
     /// </summary>
     public async Task<MapSnapshotDto> AdvanceWorldTicksAsync(string shardId, int tickCount, CancellationToken ct = default)
@@ -459,7 +638,8 @@ public sealed partial class LiveNeighborhoodCoordinator(
             return null;
         }
 
-        return await ExecuteDirectEscrowBarterAsync(shardId, map, resident, ownResource, lowest.Resource, 4, consumeCp, ct);
+        var desiredQty = ownAvail >= 60 ? 8 : 6;
+        return await ExecuteDirectEscrowBarterAsync(shardId, map, resident, ownResource, lowest.Resource, desiredQty, consumeCp, ct);
     }
 
     private async Task<AgentTurnOutcomeDto?> ExecuteDirectEscrowBarterAsync(
@@ -475,12 +655,14 @@ public sealed partial class LiveNeighborhoodCoordinator(
         var resGrain = grains.GetGrain<IResidentAgentGrain>(resident.ResidentId);
         var myRecvEntry = resident.Inventory.Single(i => i.Resource == requestResource);
         var myHeadroom = ShardKeys.MaxInventoryPerResource - (myRecvEntry.AvailableQty + myRecvEntry.EscrowedQty);
-        var qty = Math.Min(quantity, myHeadroom);
-        if (qty < 1)
+        var maxQty = Math.Min(quantity, myHeadroom);
+        if (maxQty < 1)
         {
             return null;
         }
 
+        // Rank neighbors by best complementary supply (highest available requestResource + highest headroom for offerResource)
+        var rankedPartners = new List<(PlotSnapshotDto Plot, ResidentSnapshotDto Snap, int TradeQty, int Score)>();
         foreach (var plot in map.Plots.Where(p => p.OwnerResidentId is not null && !string.Equals(p.OwnerResidentId, resident.ResidentId, StringComparison.Ordinal)))
         {
             var partnerId = plot.OwnerResidentId!;
@@ -493,11 +675,20 @@ public sealed partial class LiveNeighborhoodCoordinator(
             var partnerAvail = partnerSnap.Inventory.Single(i => i.Resource == requestResource).AvailableQty;
             var partnerRecv = partnerSnap.Inventory.Single(i => i.Resource == offerResource);
             var partnerHeadroom = ShardKeys.MaxInventoryPerResource - (partnerRecv.AvailableQty + partnerRecv.EscrowedQty);
-            if (partnerAvail < qty || partnerHeadroom < qty)
+            var feasibleQty = Math.Min(maxQty, Math.Min(partnerAvail, partnerHeadroom));
+            if (feasibleQty < 2)
             {
                 continue;
             }
 
+            var producesRequested = BlueprintCatalog.GetProducedResource(partnerSnap.Specialty) == requestResource;
+            var score = (producesRequested ? 100 : 0) + partnerAvail + partnerHeadroom;
+            rankedPartners.Add((plot, partnerSnap, feasibleQty, score));
+        }
+
+        foreach (var (plot, partnerSnap, qty, _) in rankedPartners.OrderByDescending(p => p.Score))
+        {
+            var partnerId = partnerSnap.ResidentId;
             if (consumeCp)
             {
                 var cpRes = await resGrain.SpendCivicEnergyAsync(1, $"Bartered {qty} {offerResource} for {qty} {requestResource} with {partnerSnap.DisplayName}.");

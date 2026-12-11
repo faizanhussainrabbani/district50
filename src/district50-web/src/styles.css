@@ -2182,3 +2182,180 @@ body,
     aspect-ratio: 4 / 3;
   }
 }
+
+/* ── In-Game Player Guide Modal (? Guide) ──────────────────────────────── */
+
+.guide-card {
+  max-width: 600px;
+}
+
+.guide-header {
+  background: linear-gradient(180deg, #f8f2e4, #fcfaf4);
+}
+
+.guide-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 10px 18px;
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.guide-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.guide-tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.guide-tab.active {
+  background: #fffdf8;
+  color: var(--ink);
+  border-color: var(--border-strong);
+  box-shadow: 0 2px 6px rgba(26, 33, 28, 0.06);
+}
+
+.guide-lead {
+  margin: 0 0 12px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.guide-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px;
+}
+
+.guide-tile {
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.guide-tile-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.guide-tile p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--ink-muted);
+}
+
+.guide-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.guide-steps li {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.guide-steps li p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.guide-note {
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: #fff8e6;
+  border: 1px solid rgba(166, 108, 18, 0.28);
+  font-size: 12px;
+  line-height: 1.42;
+  color: #5c3c0e;
+}
+
+@media (max-width: 560px) {
+  .guide-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── Economy Tab: Direct Barter Order Card ──────────────────────────────── */
+
+.quick-barter-card {
+  padding: 10px 11px;
+  border-radius: 11px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.quick-barter-prompt {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}
+
+.quick-barter-btns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.barter-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: #fffdf8;
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.barter-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: #fdf4ef;
+  transform: translateY(-1px);
+}
+
+.barter-btn.needed {
+  border-color: rgba(200, 90, 48, 0.45);
+  background: #fff8f1;
+}
+
+.barter-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.barter-qty-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--forest);
+}

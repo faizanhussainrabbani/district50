@@ -9,3 +9,5 @@ public sealed record ResolveEscalationBody(EscalationStatus Decision, string? Re
 public sealed record ChatReportBody(Guid MessageId, string ReporterUserId, string TargetUserId, string Reason);
 
 public sealed record AuthSessionRequestBody(string ResidentId);
+
+public sealed record DirectBarterBody(ResourceType RequestResource, int Quantity = 6);
